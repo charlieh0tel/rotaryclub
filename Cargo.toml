@@ -1,6 +1,6 @@
 [package]
 name = "rotaryclub"
-version = "4.3.2"
+version = "4.3.3"
 # Not published today. Delete this line when it should be.
 publish = false
 edition = "2024"
