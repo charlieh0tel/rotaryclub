@@ -3,7 +3,7 @@ mod json;
 mod kn5r;
 mod text;
 
-use chrono::Utc;
+use jiff::Timestamp;
 
 pub use self::csv::CsvFormatter;
 pub use self::json::JsonFormatter;
@@ -61,11 +61,37 @@ pub fn create_formatter(format: OutputFormat, verbose: bool) -> Box<dyn Formatte
 }
 
 pub fn iso8601_timestamp() -> String {
-    Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
 }
 
 pub fn timestamp_millis() -> u64 {
-    Utc::now().timestamp_millis() as u64
+    Timestamp::now().as_millisecond() as u64
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn iso8601_shape() {
+        let ts = iso8601_timestamp();
+        let b = ts.as_bytes();
+        assert_eq!(b.len(), 24, "{ts}");
+        for (i, c) in [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')] {
+            assert_eq!(b[i], c, "{ts}");
+        }
+        assert_eq!(&ts[19..20], ".");
+        assert!(ts.ends_with('Z'), "{ts}");
+    }
+
+    #[test]
+    fn millis_agree_with_iso8601() {
+        let ms = timestamp_millis() as i64;
+        let parsed: Timestamp = iso8601_timestamp().parse().unwrap();
+        assert!((parsed.as_millisecond() - ms).abs() < 1000);
+    }
 }
 
 #[cfg(test)]
