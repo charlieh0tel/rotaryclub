@@ -84,23 +84,41 @@ Bearing: 137.5° (raw: 136.8°) confidence: 0.95
 See [METRICS.md](METRICS.md) for what each of these can and cannot see, what the CI
 gates cover, and how to add a metric without fooling yourself.
 
-- `bearing`: Smoothed azimuth estimate in degrees, wrapped to `[0, 360)`.
+- `bearing`: Smoothed azimuth estimate in degrees, wrapped to `[0, 360)`: an average over the
+  last five blocks of audio (about 107 ms). Each block counts by the inverse of its own variance
+  plus an allowance for how far the bearing may have drifted since, 12 degrees over a second and
+  growing with the square root of time (`drift_deg` in the library's configuration). So a strong
+  signal follows its newest block, a weak one uses the whole window, and a brief fade is
+  carried by the blocks before it.
 - `raw`: Instantaneous unsmoothed azimuth estimate in degrees, wrapped to `[0, 360)`.
-- `confidence`: Quality score in `[0, 1]`, derived from `bearing_uncertainty_deg` as
+- `confidence`: Quality score for `bearing` in `[0, 1]`, derived from `bearing_uncertainty_deg` as
   `1 / (1 + (uncertainty / half_confidence_deg)^2)`. It reads 0.5 at the configured
   half-confidence point, six degrees by default, and 0 when the uncertainty could not
   be estimated at all — which is the absence of a claim, not a claim of a bad bearing.
-- `bearing_uncertainty_deg`: Estimated one-sigma uncertainty of this bearing, in degrees.
-  Two terms in quadrature: the doppler tone against the noise it sits in — `1/(snr·looks)`
+- `bearing_uncertainty_deg`: Estimated one-sigma uncertainty of `bearing`, in degrees:
+  the average of its blocks' own figures, under the weights the bearing uses, plus the drift
+  allowed over their age. So it is never below that of the best block, and weak or old blocks
+  raise it. A block's figure has
+  two terms in quadrature: the doppler tone against the noise it sits in — `1/(snr·looks)`
   with `looks` counted against the filter's measured noise-equivalent bandwidth and
   deflated by the residual's measured lag correlation, plus a threshold correction where
   outliers leave the linear regime — and the timing variance of the north tick actually
   emitted. Empty when it cannot be estimated. This is precision rather than accuracy: a
   displacement every estimate shares — a reflection, a mis-set north offset, a detection
-  bias the DPLL follows perfectly — is invisible to it. Measured against the bearing
+  bias the DPLL follows perfectly — is invisible to it.
+
+  The drift allowance is a fixed assumption, not a measurement: a source that moves faster than
+  it allows leaves `bearing` further behind than stated. Judged against the next block's
+  `raw`, the typical error matches the figure on two of the three recordings and is 1.5
+  times it on the third. Where the signal is weak on the two wouxun recordings it is about
+  twice the figure, and sudden jumps during fades are not covered.
+
+  For a single block, measured against the bearing
   scatter at precision scale (contiguous 40 ms windows on carrier-bearing stretches), it
   runs at 1.2 to 1.4 on all three recordings and about 1.2 to 1.8 on synthetic signal —
-  slightly conservative everywhere.
+  slightly conservative everywhere. For the smoothed bearing it is more
+  so on a steady signal, 1.9 to 2.4 times the actual error: averaging does cut independent
+  noise, but the figure takes no credit for that.
 
   Scale matters when checking it: fading and multipath wander the bearing over seconds,
   and at long windows that wander lands in measured scatter as apparent understatement of
@@ -114,7 +132,7 @@ gates cover, and how to add a metric without fooling yourself.
   improves median error by 5 percent while discarding 42 percent of the bearings, against
   23 to 58 percent on a clean channel, and rank correlation against actual error falls from
   0.40 to 0.13. See `probe_confidence_multipath`.
-- `snr_db`: Estimated in-band Doppler SNR (dB), computed from correlated signal power versus residual power.
+- `snr_db`: This and the metrics below describe the newest block, not the average. Estimated in-band Doppler SNR (dB), computed from correlated signal power versus residual power.
 - `signal_strength`: Carrier-presence metric in `[0, 1]`: the fraction of in-band amplitude
   that projects onto the tick-locked reference, behind an absolute in-band power gate. Both
   methods report the same quantity. (Zero-crossing used to report crossing density, which

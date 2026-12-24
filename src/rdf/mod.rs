@@ -1,6 +1,7 @@
 pub mod bearing;
 mod bearing_calculator_base;
 mod bearing_correlation;
+mod bearing_smoother;
 mod bearing_zero_crossing;
 pub mod north_ref;
 mod north_ref_common;

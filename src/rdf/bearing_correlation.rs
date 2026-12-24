@@ -104,7 +104,7 @@ impl CorrelationBearingCalculator {
         }
 
         // Calculate confidence metrics
-        let metrics = self.calculate_metrics(north_tick, signal_power, correlation_magnitude);
+        let mut metrics = self.calculate_metrics(north_tick, signal_power, correlation_magnitude);
 
         // No signal-strength gate here. This method's signal strength is the
         // fraction of power that correlated with the reference, which falls
@@ -129,7 +129,10 @@ impl CorrelationBearingCalculator {
         let raw_bearing = phase_to_bearing(normalized_phase);
 
         // Apply smoothing
-        let smoothed_bearing = self.base.smooth_bearing(raw_bearing);
+        let (smoothed_bearing, uncertainty) = self
+            .base
+            .smooth_bearing(raw_bearing, metrics.bearing_uncertainty_deg);
+        metrics.bearing_uncertainty_deg = uncertainty;
 
         Some(BearingMeasurement {
             bearing_degrees: smoothed_bearing,

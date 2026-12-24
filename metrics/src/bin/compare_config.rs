@@ -83,6 +83,7 @@ struct Args {
 const KEYS: &[&str] = &[
     "audio.sample_rate",
     "audio.buffer_size",
+    "bearing.confidence.drift_deg",
     "bearing.smoothing_window",
     "doppler.method",
     "doppler.north_tick_timing_adjustment_us",
@@ -126,6 +127,7 @@ fn apply(config: &mut RdfConfig, assignment: &str) -> Result<()> {
     match key {
         "audio.sample_rate" => config.audio.sample_rate = count(key)? as u32,
         "audio.buffer_size" => config.audio.buffer_size = count(key)?,
+        "bearing.confidence.drift_deg" => config.bearing.confidence.drift_deg = number(key)?,
         "bearing.smoothing_window" => config.bearing.smoothing_window = count(key)?,
         "doppler.method" => config.doppler.method = parse_enum::<BearingMethod>(value, key)?,
         "doppler.north_tick_timing_adjustment_us" => {

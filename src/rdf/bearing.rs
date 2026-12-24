@@ -84,6 +84,13 @@ pub(super) fn validate_confidence_config(config: &ConfidenceConfig) -> Result<()
             config.half_confidence_deg
         )));
     }
+    if !config.drift_deg.is_finite() || config.drift_deg < 0.0 {
+        return Err(RdfError::Config(format!(
+            "bearing.confidence.drift_deg is {}, must be a finite number no less than 0; it is \
+             how far a bearing may wander in one second",
+            config.drift_deg
+        )));
+    }
     if let Some(min) = config.min_signal_strength
         && (!min.is_finite() || !(0.0..=1.0).contains(&min))
     {
@@ -207,8 +214,12 @@ pub struct ConfidenceMetrics {
     /// other metrics do not -- whether the looks agree with each other, as
     /// against how strong they were or how uncertain the answer is.
     pub resultant_length: f32,
-    /// Estimated one-sigma uncertainty of this bearing, in degrees, or None
-    /// where it cannot be estimated.
+    /// Estimated one-sigma uncertainty of the smoothed bearing, in degrees,
+    /// or None where it cannot be estimated. The other metrics describe only
+    /// the newest block of audio.
+    ///
+    /// Each block's uncertainty is estimated as below, and the smoothed
+    /// bearing states their weighted average; see `BearingSmoother`.
     ///
     /// Two things move a bearing off the truth and this is meant to carry
     /// both. The Doppler phase scatters from rotation to rotation, and
@@ -247,7 +258,7 @@ pub(super) fn resultant_length_from_snr(snr_db: f32) -> f32 {
 }
 
 impl ConfidenceMetrics {
-    /// Confidence in this bearing, from 0 to 1.
+    /// Confidence in the smoothed bearing, from 0 to 1.
     ///
     /// A ratio rather than a subtraction, so the score keeps resolution over
     /// the whole range the uncertainty covers instead of bottoming out. At
@@ -279,11 +290,12 @@ impl ConfidenceMetrics {
 /// Contains a bearing angle measurement with smoothing and confidence metrics.
 #[derive(Debug, Clone, Copy)]
 pub struct BearingMeasurement {
-    /// Smoothed bearing angle in degrees (0-360)
+    /// Bearing averaged over recent blocks of audio, each weighted by its
+    /// signal, in degrees (0-360)
     pub bearing_degrees: f32,
     /// Raw (unsmoothed) bearing angle in degrees (0-360)
     pub raw_bearing: f32,
-    /// Combined confidence metric (0-1 range, higher is better)
+    /// Confidence in `bearing_degrees` (0-1 range, higher is better)
     pub confidence: f32,
     /// Whether the signal strength reached the threshold for this method.
     ///

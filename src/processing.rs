@@ -297,7 +297,10 @@ impl RdfProcessor {
 mod tests {
     use super::*;
     use crate::config::{BearingMethod, RdfConfig};
-    use crate::simulation::{angle_error, circular_mean_degrees, generate_test_signal};
+    use crate::simulation::{
+        angle_error, circular_mean_degrees, generate_test_signal,
+        generate_test_signal_with_bearing_fn,
+    };
 
     fn default_config() -> RdfConfig {
         RdfConfig::default()
@@ -514,6 +517,41 @@ mod tests {
         assert!(ticks.is_sorted_by_key(at));
         assert!(ticks.iter().any(|t| at(t) < before_gap));
         assert!(ticks.iter().any(|t| at(t) >= before_gap + block));
+    }
+
+    #[test]
+    fn test_long_gap_empties_the_smoothing_window() {
+        let config = default_config();
+        let block = config.audio.buffer_size;
+        let gap_start = block * 20;
+        let gap = block * config.bearing.smoothing_window;
+        let sample_rate = config.audio.sample_rate;
+        let signal = generate_test_signal_with_bearing_fn(
+            1.0,
+            sample_rate,
+            config.doppler.expected_freq,
+            |t| {
+                if t * (sample_rate as f32) < gap_start as f32 {
+                    200.0
+                } else {
+                    320.0
+                }
+            },
+        );
+        for method in [BearingMethod::Correlation, BearingMethod::ZeroCrossing] {
+            let mut config = config.clone();
+            config.doppler.method = method;
+            let mut processor = RdfProcessor::new(&config, false, true).unwrap();
+            processor.process_audio(&signal[..gap_start * 2]);
+            processor.advance_samples(gap);
+            let after = &signal[(gap_start + gap) * 2..][..block * 2];
+            let ticks = processor.process_audio(after);
+            let bearing = ticks.last().unwrap().bearing.unwrap();
+            assert!(
+                angle_error(bearing.bearing_degrees, bearing.raw_bearing).abs() < 0.01,
+                "{method:?}: {bearing:?}"
+            );
+        }
     }
 
     #[test]
