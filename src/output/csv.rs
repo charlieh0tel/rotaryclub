@@ -1,4 +1,4 @@
-use super::{BearingOutput, Formatter, iso8601_timestamp};
+use super::{BearingOutput, Formatter};
 
 /// A float as a CSV cell: the number, or empty where it does not exist --
 /// the same convention the optional columns already use. An unquoted NaN
@@ -21,7 +21,7 @@ impl Formatter for CsvFormatter {
             .map_or(String::new(), |v| csv_num(v, 4));
         format!(
             "{},{},{},{},{},{},{},{},{},{},{},{}",
-            iso8601_timestamp(),
+            output.time,
             csv_num(output.bearing, 1),
             csv_num(output.raw, 1),
             csv_num(output.confidence, 2),

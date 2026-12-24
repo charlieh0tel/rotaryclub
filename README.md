@@ -133,6 +133,16 @@ gates cover, and how to add a metric without fooling yourself.
   peak value*. They are carried here unscaled and reported on every output. That format wants them as 0-999 and
   0-999 thousandths respectively; the scaling belongs to the formatter, not the pipeline.
 
+#### Time
+
+`ts` in JSON and CSV is when the north tick behind the bearing was captured, not when the
+line was printed:
+
+- Live audio: estimated UTC time of day, such as `2026-01-31T12:34:56.789Z`.
+- Recordings: seconds from the start, such as `12.3456`; a number in JSON, not a string.
+
+The KN5R sentence carries the same time in milliseconds.
+
 #### North Tracking Quality Measures
 
 - `lock_quality`: DPLL-only lock score in `[0, 1]`: `1 - phase_error_std_dev / (pi/sqrt(3))`,

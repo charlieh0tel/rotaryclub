@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::config::AudioConfig;
 use crate::error::{RdfError, Result};
@@ -28,6 +28,8 @@ pub fn list_input_devices() -> Result<Vec<String>> {
 /// lost, rather than at dequeue time (up to a full queue later).
 pub struct AudioChunk {
     pub gap_before_frames: usize,
+    /// When the first frame was captured, by the system clock.
+    pub captured_at: SystemTime,
     pub samples: Vec<f32>,
 }
 
@@ -223,9 +225,15 @@ impl AudioCapture {
         let mut send_chunk = move |samples: Vec<f32>, info: &cpal::InputCallbackInfo| {
             // Data is interleaved stereo.
             let frames = samples.len() / 2;
-            gap.chunk_captured(info.timestamp().capture, frames);
+            let timestamp = info.timestamp();
+            gap.chunk_captured(timestamp.capture, frames);
+            let age = timestamp
+                .callback
+                .saturating_duration_since(timestamp.capture);
+            let now = SystemTime::now();
             let chunk = AudioChunk {
                 gap_before_frames: gap.pending_frames,
+                captured_at: now.checked_sub(age).unwrap_or(now),
                 samples,
             };
             match tx.try_send(Ok(chunk)) {

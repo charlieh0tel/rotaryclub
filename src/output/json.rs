@@ -1,4 +1,4 @@
-use super::{BearingOutput, Formatter, iso8601_timestamp};
+use super::{BearingOutput, Formatter, OutputTime};
 
 /// A float as a JSON value: the number, or `null` where the number does not
 /// exist. Bare NaN and Infinity are not JSON, and `format!("{:.1}", f32::NAN)`
@@ -16,6 +16,10 @@ pub struct JsonFormatter;
 
 impl Formatter for JsonFormatter {
     fn format(&self, output: &BearingOutput) -> String {
+        let ts = match output.time {
+            OutputTime::FromStart(_) => output.time.to_string(),
+            OutputTime::Clock(_) => format!("\"{}\"", output.time),
+        };
         let lock = output
             .lock_quality
             .map_or("null".to_string(), |q| json_num(q, 2));
@@ -23,8 +27,8 @@ impl Formatter for JsonFormatter {
             .phase_error_variance
             .map_or("null".to_string(), |v| json_num(v, 4));
         format!(
-            r#"{{"ts":"{}","bearing":{},"raw":{},"confidence":{},"snr_db":{},"bearing_uncertainty_deg":{},"signal_strength":{},"signal_present":{},"resultant_length":{},"tone_peak":{},"lock_quality":{},"phase_error_variance":{}}}"#,
-            iso8601_timestamp(),
+            r#"{{"ts":{},"bearing":{},"raw":{},"confidence":{},"snr_db":{},"bearing_uncertainty_deg":{},"signal_strength":{},"signal_present":{},"resultant_length":{},"tone_peak":{},"lock_quality":{},"phase_error_variance":{}}}"#,
+            ts,
             json_num(output.bearing, 1),
             json_num(output.raw, 1),
             json_num(output.confidence, 2),

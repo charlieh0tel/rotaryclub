@@ -5,7 +5,8 @@
 //! - Positions 1-4: bearing angle × 10 (0-3599), zero-padded
 //! - Positions 5-7: angle vector average magnitude (0-999), zero-padded
 //! - Positions 8-10: FIR filtered Doppler tone peak value (0-999), zero-padded
-//! - Positions 11-25: Unix timestamp in milliseconds, zero-padded
+//! - Positions 11-25: Unix timestamp in milliseconds, zero-padded; for a
+//!   recording, milliseconds from its start
 //!
 //! Example: `C3469960084001663117493011` = 346.9°, magnitude 960, tone 084.
 //! Note the timestamp is zero-padded to 15 digits, so the whole sentence is
@@ -17,7 +18,7 @@
 //! two are not the same source and the second is the one that decides: the
 //! format document names the fields, the engine defines them.
 
-use super::{BearingOutput, Formatter, timestamp_millis};
+use super::{BearingOutput, Formatter};
 
 pub struct Kn5rFormatter;
 
@@ -38,7 +39,7 @@ impl Formatter for Kn5rFormatter {
         let tone_peak = (output.tone_peak.clamp(0.0, 1.0) * 1000.0)
             .round()
             .min(999.0) as u16;
-        let ts = timestamp_millis();
+        let ts = output.time.millis();
 
         format!("C{angle:04}{magnitude:03}{tone_peak:03}{ts:015}")
     }

@@ -7,6 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use jiff::Timestamp;
 use rotaryclub::config::RdfConfig;
 use rotaryclub::simulation::{angle_error, circular_mean_degrees, generate_test_signal};
 
@@ -155,7 +156,14 @@ fn read_wav(path: &Path) -> Vec<f32> {
         .collect()
 }
 
-/// The CSV records without their first column, the time of day.
+fn times(csv: &str) -> Vec<&str> {
+    csv.lines()
+        .skip(1)
+        .map(|line| line.split_once(',').unwrap().0)
+        .collect()
+}
+
+/// The CSV records without their first column, the time.
 fn untimed_records(csv: &str) -> Vec<&str> {
     csv.lines()
         .skip(1)
@@ -182,12 +190,13 @@ fn test_live_capture_matches_the_same_audio_from_a_file() {
     audio.truncate(audio.len() / block * block);
 
     let mut device = PipeDevice::new("live");
+    let started = Timestamp::now();
     let dump = device.dir.join("dump.wav");
     let stdout = device.dir.join("stdout");
     let stderr = device.dir.join("stderr");
     let mut child = device
         .command()
-        .args(["--format", "csv", "--dump-audio"])
+        .args(["--output-rate", "10", "--format", "csv", "--dump-audio"])
         .arg(&dump)
         .stdout(File::create(&stdout).unwrap())
         .stderr(File::create(&stderr).unwrap())
@@ -217,6 +226,7 @@ fn test_live_capture_matches_the_same_audio_from_a_file() {
     } else {
         child.kill().ok();
     }
+    let ended = Timestamp::now();
     let dir = device.unplug();
     let status = child.wait().unwrap();
     let log = std::fs::read_to_string(&stderr).unwrap();
@@ -229,7 +239,7 @@ fn test_live_capture_matches_the_same_audio_from_a_file() {
     );
 
     let from_file = Command::new(env!("CARGO_BIN_EXE_rotaryclub"))
-        .args(["--format", "csv", "-i"])
+        .args(["--output-rate", "10", "--format", "csv", "-i"])
         .arg(&dump)
         .output()
         .unwrap();
@@ -238,6 +248,24 @@ fn test_live_capture_matches_the_same_audio_from_a_file() {
     std::fs::remove_dir_all(&dir).unwrap();
 
     assert_eq!(untimed_records(&live), untimed_records(&from_file));
+
+    let captured_at: Vec<Timestamp> = times(&live).iter().map(|ts| ts.parse().unwrap()).collect();
+    assert!(
+        captured_at.iter().all(|at| (started..=ended).contains(at)),
+        "{captured_at:?} not all within {started} to {ended}"
+    );
+    assert!(captured_at.is_sorted(), "{captured_at:?}");
+
+    let from_start: Vec<f64> = times(&from_file)
+        .iter()
+        .map(|ts| ts.parse().unwrap())
+        .collect();
+    let rotation = 1.0 / config.doppler.expected_freq as f64;
+    // The last record is the final tick, reported whatever the interval.
+    for pair in from_start[..from_start.len() - 1].windows(2) {
+        let late = pair[1] - pair[0] - 0.1;
+        assert!((-0.001..=2.0 * rotation).contains(&late), "{from_start:?}");
+    }
 
     let bearings: Vec<f32> = untimed_records(&live)
         .iter()
