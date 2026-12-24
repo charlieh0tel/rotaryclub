@@ -183,7 +183,8 @@ gates cover, and how to add a metric without fooling yourself.
 
     --remove-dc                  Remove DC offset from audio
 
-    --dump-audio <PATH>          Dump captured audio to WAV file
+    --dump-audio <PATH>          Dump captured audio to WAV file; over about 3 hours, it
+                                 continues in numbered files (name-2.wav, ...)
 
     --north-tick-gain <DB>       North tick input gain in dB [default: 0]
 
