@@ -23,8 +23,44 @@ jobs:
       toolchain: "1.98.1"
       build-deps: "libasound2-dev libdbus-1-dev"
 
-  update-apt-repo:
+  # Packages must run on any CPU of their architecture, not just one like
+  # the builder's. Emulating the oldest supported CPU turns a stray
+  # target-cpu or target-feature flag into an illegal instruction here
+  # instead of on a user's Raspberry Pi.
+  baseline-cpu:
+    name: Run on baseline CPU (${{ matrix.arch }})
     needs: build-deb
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-22.04
+            qemu: qemu-x86_64 -cpu qemu64
+          - arch: arm64
+            os: ubuntu-22.04-arm
+            qemu: qemu-aarch64 -cpu cortex-a53
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: debian-package-${{ matrix.arch }}
+          path: deb
+
+      - name: Install package and emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user ./deb/*.deb
+
+      - name: Process a recording
+        run: ${{ matrix.qemu }} /usr/bin/rotaryclub -i data/doppler-test-2023-04-10-ft-70d.wav > /dev/null
+
+  update-apt-repo:
+    needs: [build-deb, baseline-cpu]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
