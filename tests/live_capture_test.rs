@@ -283,3 +283,93 @@ fn test_live_capture_matches_the_same_audio_from_a_file() {
         "mean bearing {mean}, expected {BEARING}"
     );
 }
+
+/// Audio is lost here on purpose: with nobody reading the output the program
+/// stops taking audio, and capture drops what its queue cannot hold.
+#[test]
+fn test_lost_audio_does_not_set_the_clock_back() {
+    // About six seconds. Filling the output pipe and the queue takes a third
+    // of it.
+    const STALLED_BLOCKS: usize = 300;
+
+    let config = RdfConfig::default();
+    let block = config.audio.buffer_size * 2;
+    let mut audio = generate_test_signal(
+        1.0,
+        config.audio.sample_rate,
+        config.doppler.expected_freq,
+        120.0,
+    );
+    audio.truncate(audio.len() / block * block);
+    let mut blocks = audio.chunks(block).cycle();
+
+    let mut device = PipeDevice::new("gap");
+    let dump = device.dir.join("dump.wav");
+    let stderr = device.dir.join("stderr");
+    let mut child = device
+        .command()
+        .args(["--output-rate", "10000", "--format", "csv", "--dump-audio"])
+        .arg(&dump)
+        .stdout(Stdio::piped())
+        .stderr(File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+
+    let log = || std::fs::read_to_string(&stderr).unwrap();
+    let dump_len = || std::fs::metadata(&dump).map_or(0, |m| m.len());
+    let mut captured = wait_until(&mut child, |child| catches_sigint(child.id()));
+    let mut played = 0;
+    captured = captured
+        && wait_until(&mut child, |_| {
+            device.play(blocks.next().unwrap());
+            played += 1;
+            played == STALLED_BLOCKS
+        });
+
+    let reader = std::thread::spawn(move || {
+        let mut csv = String::new();
+        std::io::Read::read_to_string(&mut stdout, &mut csv).unwrap();
+        csv
+    });
+    captured = captured
+        && wait_until(&mut child, |_| {
+            device.play(blocks.next().unwrap());
+            log().contains("Audio capture lost")
+        });
+    // The dump is written ahead of processing, so more of it means that audio
+    // from after the gap has been processed.
+    let enough = dump_len() + (8 * block * size_of::<f32>()) as u64;
+    captured = captured
+        && wait_until(&mut child, |_| {
+            device.play(blocks.next().unwrap());
+            dump_len() >= enough
+        });
+
+    if captured {
+        interrupt(&child);
+        wait_until(&mut child, |_| log().contains("Interrupted"));
+    } else {
+        child.kill().ok();
+    }
+    let log = log();
+    let dir = device.unplug();
+    let status = child.wait().unwrap();
+    let csv = reader.join().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(captured, "capture stalled:\n{log}");
+    assert!(status.success(), "{status}:\n{log}");
+
+    // Audio plays faster than it would be captured, so a block's last tick
+    // can be timed later than the next block's first.
+    let slack = SignedDuration::from_millis(100);
+    let mut latest = Timestamp::MIN;
+    for time in times(&csv) {
+        let at: Timestamp = time.parse().unwrap();
+        assert!(
+            latest <= at + slack,
+            "{at} was reported after {latest}:\n{log}"
+        );
+        latest = latest.max(at);
+    }
+}
