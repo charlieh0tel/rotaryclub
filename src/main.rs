@@ -1,6 +1,8 @@
 use clap::Parser;
 use rolling_stats::Stats;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod output;
 
@@ -143,6 +145,8 @@ fn main() -> anyhow::Result<()> {
     // start capturing and then die on the same error moments later.
     rotaryclub::RdfProcessor::new(&config, args.remove_dc, true).map(drop)?;
 
+    let interrupted = Arc::new(AtomicBool::new(false));
+
     let (source, is_file_input): (Box<dyn AudioSource>, bool) = match &args.input {
         Some(path) => {
             eprintln!("Loading WAV file: {}", path.display());
@@ -151,10 +155,11 @@ fn main() -> anyhow::Result<()> {
         }
         None => {
             eprintln!("Starting audio capture...");
-            (
-                Box::new(DeviceSource::new(&config.audio, args.device.as_deref())?),
-                false,
-            )
+            let mut device = DeviceSource::new(&config.audio, args.device.as_deref())?;
+            // Without this, Ctrl-C would wait for audio that a silent device
+            // may never deliver.
+            device.set_shutdown_flag(Arc::clone(&interrupted));
+            (Box::new(device), false)
         }
     };
 
@@ -199,6 +204,7 @@ fn main() -> anyhow::Result<()> {
         is_file_input,
         args.remove_dc,
         args.dump_audio.as_deref(),
+        interrupted,
     )?;
 
     if args.input.is_some()
@@ -243,6 +249,7 @@ fn run_processing_loop(
     is_file_input: bool,
     remove_dc: bool,
     dump_audio: Option<&std::path::Path>,
+    interrupted: Arc<AtomicBool>,
 ) -> anyhow::Result<ProcessingStats> {
     let mut processor = RdfProcessor::new(&config, remove_dc, true)?;
 
@@ -322,21 +329,13 @@ fn run_processing_loop(
     // process: the default SIGINT termination skipped the dump writer's
     // finalize, leaving buffered samples unwritten and the WAV header's
     // size fields stale.
-    let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
-        let interrupted = std::sync::Arc::clone(&interrupted);
-        // A second Ctrl-C falls back to the default handler via the flag
-        // check below being moot -- ctrlc keeps the handler installed, so
-        // pressing it again while a slow source blocks still only sets the
-        // flag; the source read itself is not interruptible.
-        let _ = ctrlc::set_handler(move || {
-            interrupted.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
+        let interrupted = Arc::clone(&interrupted);
+        let _ = ctrlc::set_handler(move || interrupted.store(true, Ordering::SeqCst));
     }
 
     while let Some(audio_data) = source.next_buffer()? {
-        if interrupted.load(std::sync::atomic::Ordering::SeqCst) {
-            eprintln!("Interrupted; finalizing...");
+        if interrupted.load(Ordering::SeqCst) {
             break;
         }
         processor.advance_samples(source.take_dropped_frames());
@@ -387,6 +386,10 @@ fn run_processing_loop(
             }
             next_warning_frame = frames_processed + warning_interval_frames;
         }
+    }
+
+    if interrupted.load(Ordering::SeqCst) {
+        eprintln!("Interrupted; finalizing...");
     }
 
     // Emit any tick whose search window was still pending at end-of-stream.
