@@ -71,7 +71,13 @@ tracked rotation by more than the tracker's own timing spread.
    - **Zero-crossing mode**: Zero-crossing detection with 0.01 hysteresis. Simpler but less accurate.
 4. Calculate phase offset from north tick
 5. Convert to bearing: `(phase_offset / 2π) × 360°`
-6. Moving average smoothing (window size: 5)
+6. Average over the last 5 blocks of audio, each weighted by the inverse of
+   its variance plus the drift allowed since it was heard. A strong signal so
+   follows its newest block and a weak one uses the whole window. A block
+   counts once however many ticks it holds, and lost audio ages the window.
+   The stated uncertainty is the blocks' average under the same weights, so
+   averaging never claims to beat the best block, plus the drift allowed over
+   the age of the blocks used
 
 ## Configuration
 

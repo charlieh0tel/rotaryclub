@@ -11,7 +11,7 @@ method.
 
 | Metric | Answers | Blind to |
 | --- | --- | --- |
-| `bearing_uncertainty_deg` | How far this bearing is likely to be from the average of many like it | Anything every estimate shares. A reflection, a mis-set north offset, a systematic timing error. It is precision, not accuracy |
+| `bearing_uncertainty_deg` | How far this smoothed bearing is likely to be from the average of many like it | Anything every estimate shares. A reflection, a mis-set north offset, a systematic timing error. A bearing that moves faster than the drift it allows for. It is precision, not accuracy |
 | `confidence` | The same question on a 0–1 scale against a configured half point | The same things, plus: it is a monotone function of the uncertainty and carries no independent information |
 | `snr_db` | How much of the buffer's power correlated with the rotation | Whether the correlated part points anywhere sensible |
 | `signal_strength` | Whether there is a carrier at all | Whether the bearing derived from it agrees with itself |

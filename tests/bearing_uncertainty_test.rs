@@ -658,3 +658,79 @@ fn test_uncertainty_is_calibrated_across_impairment() {
         );
     }
 }
+
+/// The smoothed bearing states no less than its best block does alone, no
+/// more than its worst plus the drift allowed over the window, and does not
+/// understate its own error on steady signal.
+#[test]
+fn test_smoothed_bearing_never_claims_to_beat_one_block() {
+    let truth = 200.0f32;
+    for method in [BearingMethod::Correlation, BearingMethod::ZeroCrossing] {
+        let mut smoothed = RdfConfig::default();
+        smoothed.doppler.method = method;
+        let mut single = smoothed.clone();
+        single.bearing.smoothing_window = 1;
+        let block = smoothed.audio.buffer_size;
+        let window = smoothed.bearing.smoothing_window;
+        let window_secs = (window * block) as f32 / smoothed.audio.sample_rate as f32;
+        let drift = smoothed.bearing.confidence.drift_deg * window_secs.sqrt();
+
+        for ratio in [0.2f32, 0.8, 6.5] {
+            let signal = generate_impaired_signal(
+                6.0,
+                smoothed.audio.sample_rate,
+                smoothed.doppler.expected_freq,
+                |_| truth,
+                SignalImpairment::at_passband_ratio(ratio),
+            );
+            let run = |config: &RdfConfig| {
+                RdfProcessor::new(config, false, true)
+                    .expect("processor")
+                    .process_signal(&signal)
+            };
+            let stated = |result: &rotaryclub::processing::TickResult| {
+                result
+                    .bearing
+                    .and_then(|b| b.metrics.bearing_uncertainty_deg)
+            };
+
+            let mut range = vec![(f32::INFINITY, 0.0f32); signal.len() / 2 / block + 1];
+            for result in &run(&single) {
+                if let Some(sigma) = stated(result) {
+                    let (low, high) = &mut range[result.north_tick.sample_index / block];
+                    *low = low.min(sigma);
+                    *high = high.max(sigma);
+                }
+            }
+
+            let (mut error, mut claimed, mut count) = (0.0f64, 0.0f64, 0usize);
+            for result in &run(&smoothed) {
+                let index = result.north_tick.sample_index / block;
+                let Some(sigma) = stated(result).filter(|_| index > window) else {
+                    continue;
+                };
+                // A tick can be reported a block after the one it falls in.
+                let blocks = &range[index - window..=(index + 1).min(range.len() - 1)];
+                let low = blocks.iter().map(|b| b.0).fold(f32::INFINITY, f32::min);
+                let high = blocks.iter().map(|b| b.1).fold(0.0, f32::max);
+                assert!(
+                    sigma >= low * 0.999 && sigma <= high.hypot(drift) * 1.001,
+                    "{method:?} at {ratio}: smoothed bearing states {sigma}, its \
+                     blocks {low} to {high}"
+                );
+                let bearing = result.bearing.expect("a bearing").bearing_degrees;
+                let e = (bearing - truth + 540.0).rem_euclid(360.0) - 180.0;
+                error += (e * e) as f64;
+                claimed += (sigma * sigma) as f64;
+                count += 1;
+            }
+            assert!(count > 5000, "expected a run of bearings, got {count}");
+            assert!(
+                claimed >= error,
+                "{method:?} at {ratio}: stated {:.2} against an error of {:.2}",
+                (claimed / count as f64).sqrt(),
+                (error / count as f64).sqrt()
+            );
+        }
+    }
+}

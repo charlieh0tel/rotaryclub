@@ -688,7 +688,7 @@ pub struct NorthTickConfig {
 /// Bearing output configuration
 #[derive(Debug, Clone)]
 pub struct BearingConfig {
-    /// Moving average window size for smoothing
+    /// Blocks of audio the smoothed bearing averages over
     pub smoothing_window: usize,
     /// Bearing output rate in Hz
     pub output_rate_hz: f32,
@@ -718,6 +718,15 @@ pub struct ConfidenceConfig {
     /// stateable: the bearing is as good as the reference timing can be
     /// resolved to.
     pub half_confidence_deg: f32,
+    /// How far, in degrees, the true bearing is taken to wander in one second,
+    /// growing with the square root of time.
+    ///
+    /// It sets how fast older blocks lose their say in the smoothed bearing,
+    /// and how much the uncertainty allows for their age. Larger follows a
+    /// moving source more closely, smaller smooths a steady one more. The
+    /// default suits the three recordings, at least two of them made ten feet
+    /// from the transmitter; one far away should wander less.
+    pub drift_deg: f32,
     /// Signal strength at or above which the bearing is reported as having a
     /// signal behind it.
     ///
@@ -768,6 +777,7 @@ impl Default for ConfidenceConfig {
     fn default() -> Self {
         Self {
             half_confidence_deg: 6.0,
+            drift_deg: 12.0,
             min_signal_strength: None,
         }
     }

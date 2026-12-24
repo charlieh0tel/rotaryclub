@@ -92,11 +92,14 @@ impl ZeroCrossingBearingCalculator {
         // Convert to bearing (0-360 degrees)
         let raw_bearing = phase_to_bearing(avg_phase);
 
-        // Apply smoothing
-        let smoothed_bearing = self.base.smooth_bearing(raw_bearing);
-
-        let metrics =
+        let mut metrics =
             self.calculate_metrics(&self.crossings, samples_per_rotation, north_tick, avg_phase);
+
+        // Apply smoothing
+        let (smoothed_bearing, uncertainty) = self
+            .base
+            .smooth_bearing(raw_bearing, metrics.bearing_uncertainty_deg);
+        metrics.bearing_uncertainty_deg = uncertainty;
 
         Some(BearingMeasurement {
             bearing_degrees: smoothed_bearing,
