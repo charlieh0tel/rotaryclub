@@ -19,9 +19,9 @@ default-members = ["."]
 
 [dependencies]
 # Audio I/O
-# audio_thread_priority makes cpal promote its own stream thread (the one
+# realtime-dbus makes cpal promote its own stream thread (the one
 # that runs the data callback) to real-time priority.
-cpal = { version = "0.17", features = ["audio_thread_priority"] }
+cpal = { version = "0.18.2", features = ["realtime-dbus"] }
 
 # Signal Processing
 pm-remez = "0.3"
