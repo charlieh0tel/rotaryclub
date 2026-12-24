@@ -81,7 +81,7 @@ impl AudioSource for DeviceSource {
                         self.pending_gap_frames = chunk.gap_before_frames;
                         self.total_dropped_frames += chunk.gap_before_frames as u64;
                         log::warn!(
-                            "Audio capture dropped {} frame(s), {} total (processing too slow)",
+                            "Audio capture lost {} frame(s), {} total",
                             chunk.gap_before_frames,
                             self.total_dropped_frames
                         );
