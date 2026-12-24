@@ -127,11 +127,8 @@ fn spawn_file_processing(
 ) -> anyhow::Result<thread::JoinHandle<()>> {
     let chunk_size = fc.config.audio.buffer_size * 2;
     let source: Box<dyn AudioSource> = Box::new(WavFileSource::new(&fc.input_path, chunk_size)?);
-    // The DSP chain must be built with the file's actual sample rate.
-    let mut config = fc.config.clone();
-    config.audio.set_sample_rate(source.sample_rate());
+    let config = fc.config.clone();
     let remove_dc = fc.remove_dc;
-    let sample_rate = config.audio.sample_rate;
 
     let handle = thread::spawn(move || {
         if let Err(e) = run_processing(
@@ -141,7 +138,6 @@ fn spawn_file_processing(
             remove_dc,
             None,
             north_offset,
-            sample_rate,
             playback_speed,
             is_playing,
             stop_requested,
@@ -230,7 +226,6 @@ fn start_processing(
         let source: Box<dyn AudioSource> = Box::new(device_source);
         let remove_dc = args.remove_dc;
         let dump_audio = args.dump_audio.clone();
-        let sample_rate = config.audio.sample_rate;
         let speed_clone = Arc::clone(&playback_speed);
         let playing_clone = Arc::clone(&is_playing);
         let stop_clone = Arc::clone(&stop_requested);
@@ -244,7 +239,6 @@ fn start_processing(
                 remove_dc,
                 dump_audio,
                 offset_clone,
-                sample_rate,
                 speed_clone,
                 playing_clone,
                 stop_clone,
@@ -309,17 +303,19 @@ fn send_tick_update(
 #[allow(clippy::too_many_arguments)]
 fn run_processing(
     mut source: Box<dyn AudioSource>,
-    config: RdfConfig,
+    mut config: RdfConfig,
     tx: Sender<GuiUpdate>,
     remove_dc: bool,
     dump_audio: Option<PathBuf>,
     north_offset: Arc<AtomicU32>,
-    sample_rate: u32,
     playback_speed: Arc<AtomicU32>,
     is_playing: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
     time_offset: f64,
 ) -> anyhow::Result<()> {
+    // A file or a device may not run at the configured rate.
+    let sample_rate = source.sample_rate();
+    config.audio.set_sample_rate(sample_rate);
     let mut processor = RdfProcessor::new(&config, remove_dc, true)?;
     // Stream the dump to disk; long live sessions must not grow in memory.
     let mut dump_writer = dump_audio
@@ -1418,4 +1414,86 @@ fn main() -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("eframe error: {}", e))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rotaryclub::simulation::{angle_error, generate_test_signal};
+
+    struct FixedRateSource {
+        samples: Vec<f32>,
+        sample_rate: u32,
+    }
+
+    impl AudioSource for FixedRateSource {
+        fn next_buffer(&mut self) -> rotaryclub::Result<Option<Vec<f32>>> {
+            let samples = std::mem::take(&mut self.samples);
+            Ok((!samples.is_empty()).then_some(samples))
+        }
+
+        fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+    }
+
+    #[test]
+    fn test_processing_follows_the_source_sample_rate() {
+        const BEARING: f32 = 120.0;
+        const SECONDS: f32 = 1.0;
+        let config = RdfConfig::default();
+
+        for sample_rate in [44_100, 96_000] {
+            assert_ne!(sample_rate, config.audio.sample_rate);
+            let source = FixedRateSource {
+                samples: generate_test_signal(
+                    SECONDS,
+                    sample_rate,
+                    config.doppler.expected_freq,
+                    BEARING,
+                ),
+                sample_rate,
+            };
+            let dump = std::env::temp_dir().join(format!(
+                "rotaryclub_gui_{sample_rate}_{}.wav",
+                std::process::id()
+            ));
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let result = run_processing(
+                Box::new(source),
+                config.clone(),
+                tx,
+                false,
+                Some(dump.clone()),
+                Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+                Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(false)),
+                0.0,
+            );
+            let dump_rate = WavFileSource::new(&dump, 2).map(|s| s.sample_rate());
+            std::fs::remove_file(&dump).ok();
+            result.unwrap();
+
+            assert_eq!(dump_rate.unwrap(), sample_rate);
+            let (time, bearing) = rx
+                .try_iter()
+                .filter_map(|update| match update {
+                    GuiUpdate::Data {
+                        time_secs, bearing, ..
+                    } => Some((time_secs, bearing?.bearing)),
+                    _ => None,
+                })
+                .last()
+                .unwrap();
+            assert!(
+                (time - SECONDS as f64).abs() < 0.05,
+                "{sample_rate} Hz: last tick at {time} s"
+            );
+            assert!(
+                angle_error(bearing, BEARING).abs() < 2.0,
+                "{sample_rate} Hz: bearing {bearing}"
+            );
+        }
+    }
 }
