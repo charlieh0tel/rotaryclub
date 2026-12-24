@@ -178,7 +178,7 @@ fn main() -> anyhow::Result<()> {
 
     // The DSP chain (filters, DPLL bounds, period scaling) is built from the
     // configured rate, so it must match the source's actual rate.
-    config.audio.sample_rate = source.sample_rate();
+    config.audio.set_sample_rate(source.sample_rate());
 
     eprintln!("=== Rotary Club - Pseudo Doppler RDF ===");
     eprintln!("Sample rate: {} Hz", config.audio.sample_rate);
@@ -450,7 +450,8 @@ fn run_processing_loop(
         eprintln!("Interrupted; finalizing...");
     }
 
-    // Emit any tick whose search window was still pending at end-of-stream.
+    // Whatever was still short of a block, and the last tick, whose search
+    // window was still pending.
     let final_ticks = processor.finish();
     if let Some(freq) = processor.rotation_frequency()
         && !final_ticks.is_empty()
@@ -458,14 +459,14 @@ fn run_processing_loop(
         rotation_stats.update(freq);
     }
     let phase_error_variance = processor.phase_error_variance();
-    for result in &final_ticks {
+    for (i, result) in final_ticks.iter().enumerate() {
         emit_tick(
             result,
             buffer_time,
             phase_error_variance,
             &mut bearing_stats,
             &mut next_output_frame,
-            true,
+            i + 1 == final_ticks.len(),
         )?;
     }
 

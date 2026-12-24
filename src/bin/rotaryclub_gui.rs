@@ -129,7 +129,7 @@ fn spawn_file_processing(
     let source: Box<dyn AudioSource> = Box::new(WavFileSource::new(&fc.input_path, chunk_size)?);
     // The DSP chain must be built with the file's actual sample rate.
     let mut config = fc.config.clone();
-    config.audio.sample_rate = source.sample_rate();
+    config.audio.set_sample_rate(source.sample_rate());
     let remove_dc = fc.remove_dc;
     let sample_rate = config.audio.sample_rate;
 

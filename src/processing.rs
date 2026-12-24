@@ -1,4 +1,3 @@
-use crate::audio::AudioRingBuffer;
 use crate::config::{AudioConfig, BearingMethod, RdfConfig};
 use crate::error::Result;
 use crate::rdf::{
@@ -12,30 +11,37 @@ pub struct TickResult {
     pub bearing: Option<BearingMeasurement>,
 }
 
+/// What a stretch of audio produced: its ticks, and the filtered audio behind
+/// them.
+#[derive(Default)]
+struct BlockOutput {
+    ticks: Vec<TickResult>,
+    doppler: Vec<f32>,
+    north: Vec<f32>,
+}
+
 pub struct RdfProcessor {
     north_tracker: NorthReferenceTracker,
     bearing_calc: Option<Box<dyn BearingCalculator>>,
     dc_remover_doppler: DcRemover,
     dc_remover_north: DcRemover,
-    ring_buffer: AudioRingBuffer,
+    /// Interleaved audio waiting to fill a block.
+    partial_block: Vec<f32>,
+    /// From a partial block cut short by a gap, until the next call returns it.
+    before_gap: BlockOutput,
     audio_config: AudioConfig,
     last_north_tick: Option<NorthTick>,
     remove_dc: bool,
-    doppler_buf: Vec<f32>,
+    filtered_doppler: Vec<f32>,
+    filtered_north: Vec<f32>,
 }
 
 impl RdfProcessor {
     pub fn new(config: &RdfConfig, remove_dc: bool, compute_bearings: bool) -> Result<Self> {
-        // A zero buffer size reaches slice::chunks(0), which panics; one
-        // above the ring capacity makes process_audio and process_signal
-        // chunk differently (measured at ~0.02 degrees of divergence), so
-        // the capacity is the honest upper bound.
-        let capacity = AudioRingBuffer::capacity();
-        if config.audio.buffer_size == 0 || config.audio.buffer_size > capacity {
-            return Err(crate::error::RdfError::Config(format!(
-                "audio.buffer_size is {}, must be within 1..={capacity} (the ring                  buffer capacity)",
-                config.audio.buffer_size
-            )));
+        if config.audio.buffer_size == 0 {
+            return Err(crate::error::RdfError::Config(
+                "audio.buffer_size is 0, must be at least 1".into(),
+            ));
         }
         // The doppler AGC clamps to these bounds and f32::clamp panics on a
         // reversed or NaN pair -- at the first loud buffer, not here, unless
@@ -119,40 +125,64 @@ impl RdfProcessor {
             bearing_calc,
             dc_remover_doppler: DcRemover::with_cutoff(sample_rate, 1.0),
             dc_remover_north: DcRemover::with_cutoff(sample_rate, 1.0),
-            ring_buffer: AudioRingBuffer::new(),
+            partial_block: Vec::with_capacity(config.audio.buffer_size * 2),
+            before_gap: BlockOutput::default(),
             audio_config: config.audio.clone(),
             last_north_tick: None,
             remove_dc,
-            doppler_buf: Vec::new(),
+            filtered_doppler: Vec::new(),
+            filtered_north: Vec::new(),
         })
     }
 
+    /// Process interleaved audio of any length.
+    ///
+    /// Bearings are measured over blocks of `audio.buffer_size` frames, since
+    /// their accuracy depends on how much audio each one sees. Audio short of
+    /// a block waits for the next call, so results do not depend on how the
+    /// stream was cut up.
     pub fn process_audio(&mut self, interleaved: &[f32]) -> Vec<TickResult> {
-        // A single call larger than the ring capacity used to silently drop
-        // its leading frames. Split oversized backend callbacks at the
-        // configured buffer size so the result matches process_signal's
-        // chunking exactly (same per-buffer bearing averaging), not just the
-        // ring-capacity bound.
-        // Capped at the ring capacity as well as the configured buffer size.
-        // Without the cap a buffer_size above the capacity makes each chunk the
-        // same length as the input, so the split re-enters this branch on a
-        // slice it never shortened and recurses until the stack goes.
-        let chunk_interleaved =
-            (self.audio_config.buffer_size * 2).clamp(2, AudioRingBuffer::capacity() * 2);
-        if interleaved.len() > AudioRingBuffer::capacity() * 2 {
-            let mut results = Vec::new();
-            for chunk in interleaved.chunks(chunk_interleaved) {
-                results.extend(self.process_audio(chunk));
+        let block_samples = self.audio_config.buffer_size * 2;
+        let mut output = std::mem::take(&mut self.before_gap);
+        let mut rest = interleaved.as_chunks::<2>().0.as_flattened();
+        while self.partial_block.len() + rest.len() >= block_samples {
+            let (head, tail) = rest.split_at(block_samples - self.partial_block.len());
+            rest = tail;
+            if self.partial_block.is_empty() {
+                self.process_block(head, &mut output);
+            } else {
+                self.partial_block.extend_from_slice(head);
+                self.process_partial_block(&mut output);
             }
-            return results;
         }
+        self.partial_block.extend_from_slice(rest);
+        self.release(output)
+    }
 
-        self.ring_buffer.push_interleaved(interleaved);
+    /// Hand back an output's ticks, keeping its filtered audio for the
+    /// accessors.
+    fn release(&mut self, output: BlockOutput) -> Vec<TickResult> {
+        self.filtered_doppler = output.doppler;
+        self.filtered_north = output.north;
+        output.ticks
+    }
 
-        let samples = self.ring_buffer.latest(interleaved.len() / 2);
-        let (mut doppler, mut north) = self
-            .audio_config
-            .split_channels_iter(samples.iter().map(|s| (s.left, s.right)), samples.len());
+    fn process_partial_block(&mut self, output: &mut BlockOutput) {
+        if self.partial_block.is_empty() {
+            return;
+        }
+        let mut block = std::mem::take(&mut self.partial_block);
+        self.process_block(&block, output);
+        block.clear();
+        self.partial_block = block;
+    }
+
+    fn process_block(&mut self, interleaved: &[f32], output: &mut BlockOutput) {
+        let frames = interleaved.as_chunks::<2>().0;
+        let (mut doppler, mut north) = self.audio_config.split_channels_iter(
+            frames.iter().map(|&[left, right]| (left, right)),
+            frames.len(),
+        );
 
         if self.remove_dc {
             self.dc_remover_doppler.process(&mut doppler);
@@ -161,81 +191,81 @@ impl RdfProcessor {
 
         let north_ticks = self.north_tracker.process_buffer(&north);
 
-        if let Some(tick) = north_ticks.last() {
-            self.last_north_tick = Some(*tick);
-        }
-
         if let Some(ref mut calc) = self.bearing_calc {
             calc.preprocess(&doppler);
         }
 
-        self.doppler_buf = doppler;
-
-        let results = north_ticks
-            .iter()
-            .map(|tick| {
-                let bearing = self
-                    .bearing_calc
-                    .as_mut()
-                    .and_then(|calc| calc.process_tick(tick));
-                TickResult {
-                    north_tick: *tick,
-                    bearing,
-                }
-            })
-            .collect();
+        self.bear_on(&north_ticks, output);
 
         if let Some(ref mut calc) = self.bearing_calc {
+            output.doppler.extend_from_slice(calc.filtered_buffer());
             calc.advance_buffer();
+        } else {
+            output.doppler.extend_from_slice(&doppler);
         }
+        output
+            .north
+            .extend_from_slice(self.north_tracker.filtered_buffer());
+    }
 
-        results
+    fn bear_on(&mut self, north_ticks: &[NorthTick], output: &mut BlockOutput) {
+        if let Some(tick) = north_ticks.last() {
+            self.last_north_tick = Some(*tick);
+        }
+        for tick in north_ticks {
+            let bearing = self
+                .bearing_calc
+                .as_mut()
+                .and_then(|calc| calc.process_tick(tick));
+            output.ticks.push(TickResult {
+                north_tick: *tick,
+                bearing,
+            });
+        }
     }
 
     /// Advance the DSP clock over frames that were lost (e.g. capture
     /// chunks dropped under overload): the north tracker coasts at its
     /// tracked frequency and the bearing calculator's sample counter moves,
     /// so timestamps after the gap stay on the real timeline.
+    ///
+    /// Audio from before the gap is processed short of a full block rather
+    /// than joined to audio from after it; the next call returns its ticks.
     pub fn advance_samples(&mut self, frames: usize) {
         if frames == 0 {
             return;
         }
+        let mut output = std::mem::take(&mut self.before_gap);
+        self.process_partial_block(&mut output);
+        self.before_gap = output;
         self.north_tracker.advance_samples(frames);
         if let Some(ref mut calc) = self.bearing_calc {
             calc.advance_samples(frames);
         }
     }
 
-    /// Emit any tick still pending at end-of-stream. Call once after the
-    /// final process_audio; the terminal tick's bearing is computed against
-    /// the last preprocessed buffer.
+    /// Process audio still short of a block and emit any tick still pending
+    /// at end-of-stream. Call once after the final process_audio; the terminal
+    /// tick's bearing is computed against the last block.
     pub fn finish(&mut self) -> Vec<TickResult> {
+        let mut output = std::mem::take(&mut self.before_gap);
+        self.process_partial_block(&mut output);
         let ticks = self.north_tracker.finish();
-        if let Some(tick) = ticks.last() {
-            self.last_north_tick = Some(*tick);
-        }
-        ticks
-            .iter()
-            .map(|tick| {
-                let bearing = self
-                    .bearing_calc
-                    .as_mut()
-                    .and_then(|calc| calc.process_tick(tick));
-                TickResult {
-                    north_tick: *tick,
-                    bearing,
-                }
-            })
-            .collect()
+        self.bear_on(&ticks, &mut output);
+        self.release(output)
     }
 
+    /// Process a whole signal, including what is left over after its last
+    /// full block.
     pub fn process_signal(&mut self, interleaved: &[f32]) -> Vec<TickResult> {
-        let chunk_size = self.audio_config.buffer_size * 2;
-        let mut all_results = Vec::new();
-        for chunk in interleaved.chunks(chunk_size) {
-            all_results.extend(self.process_audio(chunk));
-        }
-        all_results
+        let ticks = self.process_audio(interleaved);
+        let mut output = BlockOutput {
+            ticks,
+            doppler: std::mem::take(&mut self.filtered_doppler),
+            north: std::mem::take(&mut self.filtered_north),
+        };
+        self.process_partial_block(&mut output);
+        self.release(output)
     }
 
     pub fn last_north_tick(&self) -> Option<&NorthTick> {
@@ -250,15 +280,16 @@ impl RdfProcessor {
         self.north_tracker.phase_error_variance()
     }
 
+    /// Filtered Doppler audio of the blocks the last call completed, which
+    /// may be none.
     pub fn filtered_doppler(&self) -> &[f32] {
-        self.bearing_calc
-            .as_ref()
-            .map(|c| c.filtered_buffer())
-            .unwrap_or(&self.doppler_buf)
+        &self.filtered_doppler
     }
 
+    /// Filtered north audio of the blocks the last call completed, which may
+    /// be none.
     pub fn filtered_north(&self) -> &[f32] {
-        self.north_tracker.filtered_buffer()
+        &self.filtered_north
     }
 }
 
@@ -415,81 +446,74 @@ mod tests {
     }
 
     #[test]
-    fn test_process_audio_chunked_matches_process_signal() {
+    fn test_results_do_not_depend_on_how_audio_arrives() {
         let config = default_config();
-        let rotation_hz = config.doppler.expected_freq;
-        let sample_rate = config.audio.sample_rate;
-
-        let signal = generate_test_signal(0.5, sample_rate, rotation_hz, 200.0);
-
-        let mut proc_whole = RdfProcessor::new(&config, false, true).unwrap();
-        let whole_results = proc_whole.process_signal(&signal);
-
-        let mut proc_chunked = RdfProcessor::new(&config, false, true).unwrap();
-        let chunk_size = config.audio.buffer_size * 2;
-        let mut chunked_results = Vec::new();
-        for chunk in signal.chunks(chunk_size) {
-            chunked_results.extend(proc_chunked.process_audio(chunk));
-        }
-
-        let whole_bearings = extract_bearings(&whole_results);
-        let chunked_bearings = extract_bearings(&chunked_results);
-
-        assert_eq!(
-            whole_bearings.len(),
-            chunked_bearings.len(),
-            "Different number of bearings: process_signal={}, chunked={}",
-            whole_bearings.len(),
-            chunked_bearings.len()
+        let signal = generate_test_signal(
+            0.5,
+            config.audio.sample_rate,
+            config.doppler.expected_freq,
+            200.0,
         );
+        let run = |frames_per_call: usize| {
+            let mut processor = RdfProcessor::new(&config, false, true).unwrap();
+            let mut ticks = Vec::new();
+            let (mut doppler, mut north) = (Vec::new(), Vec::new());
+            for chunk in signal.chunks(frames_per_call * 2) {
+                ticks.extend(processor.process_audio(chunk));
+                doppler.extend_from_slice(processor.filtered_doppler());
+                north.extend_from_slice(processor.filtered_north());
+            }
+            ticks.extend(processor.finish());
+            doppler.extend_from_slice(processor.filtered_doppler());
+            north.extend_from_slice(processor.filtered_north());
+            let bearings: Vec<_> = ticks
+                .iter()
+                .map(|t| {
+                    (
+                        t.north_tick.sample_index,
+                        t.bearing.map(|b| (b.raw_bearing, b.bearing_degrees)),
+                    )
+                })
+                .collect();
+            (bearings, doppler, north)
+        };
 
-        for (i, (w, c)) in whole_bearings
-            .iter()
-            .zip(chunked_bearings.iter())
-            .enumerate()
-        {
-            assert!(
-                (w - c).abs() < 1e-6,
-                "Bearing {} differs: process_signal={}, chunked={}",
-                i,
-                w,
-                c
-            );
+        let whole = run(signal.len() / 2);
+        let mut processor = RdfProcessor::new(&config, false, true).unwrap();
+        let mut from_signal = extract_bearings(&processor.process_signal(&signal));
+        from_signal.extend(extract_bearings(&processor.finish()));
+        let from_audio: Vec<f32> = whole.0.iter().filter_map(|t| t.1.map(|b| b.1)).collect();
+        assert_eq!(from_signal, from_audio);
+        assert_eq!(whole.1.len(), signal.len() / 2);
+        assert_eq!(whole.2.len(), signal.len() / 2);
+        for frames_per_call in [1, 64, 1000, 1024, 1025, 5000] {
+            assert!(run(frames_per_call) == whole, "{frames_per_call} frames");
         }
     }
 
     #[test]
-    fn test_oversized_process_audio_call_loses_no_frames() {
-        // Regression test: a single call larger than the ring capacity
-        // silently discarded its leading frames and desynced the counters.
+    fn test_gap_cuts_a_block_short() {
         let config = default_config();
-        let rotation_hz = config.doppler.expected_freq;
-        let sample_rate = config.audio.sample_rate;
+        let block = config.audio.buffer_size;
+        let signal = generate_test_signal(
+            0.5,
+            config.audio.sample_rate,
+            config.doppler.expected_freq,
+            200.0,
+        );
+        let mut processor = RdfProcessor::new(&config, false, true).unwrap();
+        let before_gap = block * 5 + block / 2;
+        processor.process_audio(&signal[..before_gap * 2]);
 
-        // ~0.5 s = 24000 frames, well over the 8192-frame ring capacity.
-        let signal = generate_test_signal(0.5, sample_rate, rotation_hz, 200.0);
+        processor.advance_samples(block);
+        let after_gap = &signal[(before_gap + block) * 2..][..block * 2];
+        let ticks = processor.process_audio(after_gap);
 
-        let mut proc_reference = RdfProcessor::new(&config, false, true).unwrap();
-        let reference = proc_reference.process_signal(&signal);
-
-        let mut proc_oversized = RdfProcessor::new(&config, false, true).unwrap();
-        let oversized = proc_oversized.process_audio(&signal);
-
-        // Splitting at buffer_size matches process_signal's chunking, so the
-        // oversized single call must produce bit-identical ticks and bearings.
-        assert_eq!(reference.len(), oversized.len(), "tick counts differ");
-        for (r, o) in reference.iter().zip(oversized.iter()) {
-            assert_eq!(
-                r.north_tick.sample_index, o.north_tick.sample_index,
-                "tick positions diverged"
-            );
-            assert_eq!(
-                r.bearing.map(|b| b.bearing_degrees),
-                o.bearing.map(|b| b.bearing_degrees),
-                "bearings diverged at sample {}",
-                r.north_tick.sample_index
-            );
-        }
+        assert_eq!(processor.filtered_doppler().len(), block / 2 + block);
+        let at = |t: &TickResult| t.north_tick.sample_index;
+        assert!(ticks.is_sorted_by_key(at));
+        assert!(ticks.iter().any(|t| at(t) < before_gap));
+        assert!(ticks.iter().any(|t| at(t) >= before_gap + block));
     }
 
     #[test]
