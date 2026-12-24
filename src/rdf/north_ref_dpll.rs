@@ -37,6 +37,12 @@ const MIN_PHASE_CORRECTION_SAMPLES: usize = 16;
 /// tracker's period smoothing so the two reference figures answer at the
 /// same timescale.
 const EMITTED_INTERVAL_SMOOTHING: f32 = 0.1;
+
+/// Longest interval, in rotations, that still joins adjacent ticks. A longer
+/// one spans a rotation that went without a tick because coasting was held
+/// off, and the missing rotation is not timing error.
+const MAX_ADJACENT_INTERVAL_ROTATIONS: f32 = 1.5;
+
 /// Ticks of history, and phase-error spread, before the oscillator is treated
 /// as locked well enough to overrule a detection or to predict without one.
 const MIN_LOCKED_SAMPLES: usize = 64;
@@ -251,9 +257,10 @@ pub struct DpllNorthTracker {
     /// what this tracker actually reports rather than to its raw detections.
     /// See `reference_variance`.
     emitted_interval_variance: Option<f32>,
-    /// (compensated sample, effective fraction) of the last emitted real
-    /// tick, for the interval above. Kept as integer-plus-fraction because
-    /// past 2^24 an f32 absolute time cannot represent a sample.
+    /// (compensated sample, effective fraction) of the last emitted tick,
+    /// measured or coasted, for the interval above. Kept as
+    /// integer-plus-fraction because past 2^24 an f32 absolute time cannot
+    /// represent a sample.
     last_emitted: Option<(usize, f32)>,
     emitted_intervals_seen: u32,
     /// Recent detection intervals while unlocked, for acquisition seeding.
@@ -670,6 +677,7 @@ impl DpllNorthTracker {
         // The next tick begins a fresh interval; the min-spacing guard must
         // not compare it against a pre-gap tick.
         self.last_tick_sample = None;
+        self.last_emitted = None;
     }
 
     /// Emit a final tick for a crossing whose search window was still
@@ -958,6 +966,7 @@ impl DpllNorthTracker {
             }
             self.last_tick_sample = Some(next);
             self.last_tick_fraction = (position - next as f64) as f32;
+            self.last_emitted = Some((next, self.last_tick_fraction));
             ticks.push(NorthTick {
                 sample_index: next,
                 period: Some(period),
@@ -1209,10 +1218,15 @@ impl DpllNorthTracker {
                 + (reported_sample as i64 - compensated_sample as i64) as f32;
             // Interval between emitted ticks, integer part differenced in
             // integers for the same 2^24 reason as above.
-            if let Some((last_sample, last_frac)) = self.last_emitted {
-                let interval = (compensated_sample as i64 - last_sample as i64) as f32
-                    + self.last_tick_fraction
-                    - last_frac;
+            let adjacent_interval = self
+                .last_emitted
+                .map(|(last_sample, last_frac)| {
+                    (compensated_sample as i64 - last_sample as i64) as f32
+                        + self.last_tick_fraction
+                        - last_frac
+                })
+                .filter(|interval| *interval < period * MAX_ADJACENT_INTERVAL_ROTATIONS);
+            if let Some(interval) = adjacent_interval {
                 let deviation = interval - period;
                 let squared = deviation * deviation;
                 self.emitted_interval_variance = Some(
@@ -1618,6 +1632,75 @@ mod tests {
                 "fractional_sample_offset {} exceeds bound {}",
                 tick.fractional_sample_offset,
                 MAX_TOTAL_FRACTIONAL_OFFSET_SAMPLES
+            );
+        }
+    }
+
+    /// Feed one pulse per 30-sample rotation, except where `present` says
+    /// otherwise, and return the largest reference variance reported by any
+    /// tick after the loop has settled.
+    fn worst_settled_reference_variance(
+        present: impl Fn(usize) -> bool,
+        gap_at_rotation: Option<usize>,
+    ) -> f32 {
+        const PERIOD: usize = 30;
+        const SETTLED: usize = 1000;
+        const ROTATIONS: usize = 2000;
+        const ROTATIONS_PER_BUFFER: usize = 34;
+
+        let config = NorthTickConfig::default();
+        let mut tracker = DpllNorthTracker::new(&config, 48_000.0).unwrap();
+        let mut worst = 0.0f32;
+        for first in (0..ROTATIONS).step_by(ROTATIONS_PER_BUFFER) {
+            if gap_at_rotation
+                .is_some_and(|gap| (first..first + ROTATIONS_PER_BUFFER).contains(&gap))
+            {
+                tracker.advance_samples(PERIOD * ROTATIONS_PER_BUFFER);
+            }
+            let mut buffer = vec![0.0f32; PERIOD * ROTATIONS_PER_BUFFER];
+            for rotation in 0..ROTATIONS_PER_BUFFER {
+                if present(first + rotation) {
+                    buffer[rotation * PERIOD + 5] = config.expected_pulse_amplitude;
+                }
+            }
+            let ticks = tracker.process_buffer(&buffer);
+            if first >= SETTLED {
+                worst = ticks
+                    .iter()
+                    .filter_map(|tick| tick.reference_variance)
+                    .fold(worst, f32::max);
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn test_dpll_missing_rotations_are_not_timing_error() {
+        // One sample of timing error, squared, in radians. A rotation counted
+        // as error is thirty times that before squaring.
+        let one_sample = (2.0 * PI / 30.0).powi(2);
+        let cases = [
+            (
+                "no dropout",
+                worst_settled_reference_variance(|_| true, None),
+            ),
+            (
+                "one missed pulse",
+                worst_settled_reference_variance(|r| r != 1500, None),
+            ),
+            (
+                "one missed pulse in seventeen",
+                worst_settled_reference_variance(|r| r % 17 != 0, None),
+            ),
+            (
+                "capture gap",
+                worst_settled_reference_variance(|_| true, Some(1500)),
+            ),
+        ];
+        for (name, variance) in cases {
+            assert!(
+                variance < one_sample,
+                "{name}: reference variance {variance} exceeds one sample ({one_sample})"
             );
         }
     }
