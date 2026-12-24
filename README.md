@@ -251,6 +251,10 @@ cargo deb
 # Creates target/debian/rotaryclub_*.deb
 ```
 
+Builds run on any CPU of the target architecture. To tune one for the
+machine it is built on, and only that machine, set
+`RUSTFLAGS="-C target-cpu=native"`.
+
 **Requirements:**
 - Rust 1.85+ (edition 2024)
 - Linux with ALSA support
