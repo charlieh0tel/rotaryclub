@@ -12,7 +12,9 @@ tag, the workflow automatically:
 3. Creates Debian packages (.deb) for both architectures
 4. Creates a GitHub release for the tag
 5. Attaches the .deb packages to the release
-6. Generates release notes from commits
+6. Generates release notes from the merged pull requests
+7. Runs each package on an emulated baseline CPU, then triggers the APT
+   repository update
 
 ## Creating a Release
 
@@ -32,24 +34,34 @@ version = "1.3.0"  # Update this
 cargo build --release
 ```
 
-### 3. Commit Version Changes
+### 3. Open a Pull Request
+
+`main` is protected, so the version bump goes through a pull request like
+any other change:
 
 ```bash
+git switch -c release-1.3.0
 git add Cargo.toml Cargo.lock
 git commit -m "Bump version to 1.3.0"
+git push -u origin release-1.3.0
+gh pr create --fill
 ```
 
-### 4. Push to GitHub
+### 4. Merge When CI Is Green
 
 ```bash
-git push origin main
+gh pr checks --watch
+gh pr merge --rebase
 ```
 
 ### 5. Create and Push Tag
 
-Create a version tag and push it to trigger the automated release workflow:
+Merging rewrites the commit, so tag `main` after pulling it, not the
+release branch. Pushing the tag triggers the automated release workflow:
 
 ```bash
+git switch main
+git pull --ff-only
 git tag v1.3.0
 git push origin v1.3.0
 ```
@@ -68,8 +80,18 @@ the tests, builds the .deb for amd64 and arm64, and attaches them to a
 GitHub release. It also audits the dependency tree first and will not
 publish a release if an advisory is outstanding.
 
-The APT repository picks the new .deb up on its daily run, or immediately
-if you dispatch it:
+The workflow then runs each package on an emulated baseline CPU and, if
+that passes, triggers the APT repository update. The GitHub release is
+published without waiting for that check, so confirm that the whole run
+succeeded:
+
+```bash
+gh run list --workflow build-deb.yml --limit 1
+```
+
+The APT repository also updates daily from the published release, whether
+or not that check passed, so delete a release that fails it. To update the
+repository by hand:
 
 ```bash
 gh workflow run update-repo.yml -R charlieh0tel/apt-repo
@@ -103,18 +125,6 @@ cargo build --release
 ```
 
 ## Troubleshooting
-
-### Uncommitted Files Block Publishing
-
-If `cargo publish` complains about uncommitted files:
-
-```bash
-# Either remove/gitignore the files
-rm path/to/generated/files
-
-# Or publish anyway
-cargo publish --allow-dirty
-```
 
 ### Release Already Exists
 
