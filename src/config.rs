@@ -181,7 +181,8 @@ impl RdfConfig {
 pub struct AudioConfig {
     /// Audio sample rate in Hz (typically 48000)
     pub sample_rate: u32,
-    /// Processing buffer size in samples
+    /// Frames each bearing is measured over, however the audio arrives; also
+    /// the buffer size asked of a capture device
     pub buffer_size: usize,
     /// Number of audio channels (must be 2 for stereo)
     pub channels: u16,
@@ -821,6 +822,14 @@ impl AudioConfig {
         self.split_channels_internal(stereo_samples.iter().copied(), stereo_samples.len())
     }
 
+    /// Adopt a source's sample rate, resizing the buffer to last as long as it
+    /// did. How well a bearing is measured depends on that time.
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let scale = sample_rate as f64 / self.sample_rate as f64;
+        self.buffer_size = ((self.buffer_size as f64 * scale).round() as usize).max(1);
+        self.sample_rate = sample_rate;
+    }
+
     /// Extract doppler and north tick channels from any stereo pair iterator
     pub fn split_channels_iter<I>(&self, stereo_samples: I, capacity: usize) -> (Vec<f32>, Vec<f32>)
     where
@@ -947,6 +956,18 @@ impl Default for AgcConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_buffer_lasts_as_long_at_any_sample_rate() {
+        for (sample_rate, frames) in [(48_000, 1024), (44_100, 941), (96_000, 2048)] {
+            let mut audio = AudioConfig::default();
+            audio.set_sample_rate(sample_rate);
+            assert_eq!(
+                (audio.sample_rate, audio.buffer_size),
+                (sample_rate, frames)
+            );
+        }
+    }
 
     #[test]
     fn test_rotation_frequency_from_hz() {

@@ -335,7 +335,7 @@ fn analyze_file_impl(
     // The DSP chain and the microsecond period scaling below must use the
     // file's actual sample rate, not the configured default.
     let mut config = config.clone();
-    config.audio.sample_rate = source.sample_rate();
+    config.audio.set_sample_rate(source.sample_rate());
     let config = &config;
     let sample_rate = config.audio.sample_rate as f32;
 
@@ -376,7 +376,11 @@ fn analyze_file_impl(
     }
 
     // Recover a tick whose search window was pending at end-of-stream.
-    for result in processor.finish() {
+    let final_ticks = processor.finish();
+    if let Some(writer) = dump_writer.as_mut() {
+        writer.write_stereo(processor.filtered_doppler(), processor.filtered_north())?;
+    }
+    for result in final_ticks {
         collected_ticks.push(CollectedTick {
             sample_index: result.north_tick.sample_index,
             lock_quality: result.north_tick.lock_quality,

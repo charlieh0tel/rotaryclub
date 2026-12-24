@@ -175,6 +175,9 @@ Test file (11.6s, moving radio source):
   18,621 over the 11.62 s file. What a consumer sees is `--output-rate`,
   10 Hz by default, since the rest are averaged into it. The 265 once quoted
   here matched neither number and is not a rate this pipeline produces.
+- **Block length:** each bearing is measured over a fixed block of about 21 ms
+  (1024 frames at 48 kHz), however the sound device slices its audio, because
+  accuracy depends on it. A block is cut short only by a gap or the end
 - **Confidence:** signal-dependent; see `bearing_uncertainty_deg`. A clean
   synthetic signal reads near 1.0 and a bearing forty degrees out reads
   0.02. Earlier versions quoted 0.97, capped by a reference term charged at
