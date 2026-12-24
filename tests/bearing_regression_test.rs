@@ -1,8 +1,12 @@
-use rotaryclub::config::{AgcConfig, ConfidenceConfig, DopplerConfig, RdfConfig};
+use rotaryclub::config::{
+    AgcConfig, BearingMethod, ConfidenceConfig, DopplerConfig, NorthTrackingMode, RdfConfig,
+};
+use rotaryclub::processing::RdfProcessor;
 use rotaryclub::rdf::{
     BearingCalculator, CorrelationBearingCalculator, NorthTick, ZeroCrossingBearingCalculator,
 };
 use rotaryclub::simulation::noise_at as deterministic_noise_at;
+use rotaryclub::simulation::{angle_error, circular_mean_degrees, generate_test_signal};
 use std::f32::consts::PI;
 
 fn make_north_tick(samples_per_rotation: f32) -> NorthTick {
@@ -1223,7 +1227,7 @@ fn test_bearing_accuracy_across_rotation_and_sample_rates() {
 
     let truth = 200.0f32;
 
-    for sample_rate in [48_000u32, 96_000] {
+    for sample_rate in [44_100u32, 48_000, 96_000] {
         for rotation_hz in [1450.0f32, 1550.0, 1602.564, 1650.0] {
             for method in [BearingMethod::Correlation, BearingMethod::ZeroCrossing] {
                 let mut config = RdfConfig::default();
@@ -1261,6 +1265,93 @@ fn test_bearing_accuracy_across_rotation_and_sample_rates() {
                 );
             }
         }
+    }
+}
+
+fn bearing_configs() -> Vec<RdfConfig> {
+    let mut configs = Vec::new();
+    for mode in [NorthTrackingMode::Dpll, NorthTrackingMode::Simple] {
+        for method in [BearingMethod::Correlation, BearingMethod::ZeroCrossing] {
+            let mut config = RdfConfig::default();
+            config.north_tick.mode = mode;
+            config.doppler.method = method;
+            configs.push(config);
+        }
+    }
+    configs
+}
+
+/// Mean of a run of bearings less the true one, keeping its sign.
+fn mean_error(bearings: &[f32], truth: f32) -> f32 {
+    angle_error(circular_mean_degrees(bearings).unwrap(), truth)
+}
+
+/// The performance gates bound the size of the error, which hides a constant
+/// offset smaller than the usual scatter.
+#[test]
+fn test_bearings_have_no_constant_offset() {
+    for config in bearing_configs() {
+        let label = format!("{:?} {:?}", config.north_tick.mode, config.doppler.method);
+        let errors: Vec<f32> = (0..8)
+            .map(|i| {
+                let truth = 10.0 + 45.0 * i as f32;
+                let signal = generate_test_signal(
+                    1.0,
+                    config.audio.sample_rate,
+                    config.doppler.expected_freq,
+                    truth,
+                );
+                let bearings: Vec<f32> = RdfProcessor::new(&config, false, true)
+                    .unwrap()
+                    .process_signal(&signal)
+                    .iter()
+                    .filter_map(|r| r.bearing.map(|b| b.raw_bearing))
+                    .collect();
+                // The loop and the filters have settled by half way.
+                mean_error(&bearings[bearings.len() / 2..], truth)
+            })
+            .collect();
+        let offset = errors.iter().sum::<f32>() / errors.len() as f32;
+        assert!(
+            offset.abs() < 0.5,
+            "{label}: {offset:+.2} from {errors:.2?}"
+        );
+    }
+}
+
+#[test]
+fn test_bearings_are_right_after_a_gap_of_part_of_a_rotation() {
+    const BEARING: f32 = 200.0;
+    // 33.39 rotations, so a clock that misses the gap is 140 degrees out.
+    const GAP_FRAMES: usize = 1000;
+
+    for config in bearing_configs() {
+        let label = format!("{:?} {:?}", config.north_tick.mode, config.doppler.method);
+        let signal = generate_test_signal(
+            2.0,
+            config.audio.sample_rate,
+            config.doppler.expected_freq,
+            BEARING,
+        );
+        let gap_start = config.audio.sample_rate as usize;
+        let (before, rest) = signal.split_at(gap_start * 2);
+        let after = &rest[GAP_FRAMES * 2..];
+
+        let mut processor = RdfProcessor::new(&config, false, true).unwrap();
+        processor.process_audio(before);
+        processor.advance_samples(GAP_FRAMES);
+        // The filters start again after a gap.
+        let settled = gap_start + GAP_FRAMES + 4 * config.audio.buffer_size;
+        let bearings: Vec<f32> = processor
+            .process_audio(after)
+            .iter()
+            .filter(|r| r.north_tick.sample_index >= settled)
+            .filter_map(|r| r.bearing.map(|b| b.raw_bearing))
+            .collect();
+
+        assert!(bearings.len() > 1000, "{label}: {}", bearings.len());
+        let error = mean_error(&bearings, BEARING);
+        assert!(error.abs() < 2.0, "{label}: {error:+.2}");
     }
 }
 
