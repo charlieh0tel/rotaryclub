@@ -1,5 +1,6 @@
 use clap::Parser;
 use rolling_stats::Stats;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,6 +82,16 @@ struct Args {
     list_devices: bool,
 }
 
+/// Print a line of output, returning false once nothing is reading it, as
+/// when piped into `head`.
+fn print_line(line: &str) -> std::io::Result<bool> {
+    match writeln!(std::io::stdout(), "{line}") {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
@@ -90,7 +101,9 @@ fn main() -> anyhow::Result<()> {
             eprintln!("No input devices found.");
         } else {
             for name in &devices {
-                println!("{}", name);
+                if !print_line(name)? {
+                    break;
+                }
             }
         }
         return Ok(());
@@ -193,8 +206,10 @@ fn main() -> anyhow::Result<()> {
     eprintln!("Processing...");
 
     let formatter = create_formatter(args.format, args.verbose >= 1);
-    if let Some(header) = formatter.header() {
-        println!("{}", header);
+    if let Some(header) = formatter.header()
+        && !print_line(header)?
+    {
+        return Ok(());
     }
 
     let stats = run_processing_loop(
@@ -279,12 +294,14 @@ fn run_processing_loop(
         .transpose()?;
 
     // Emit a bearing line for one tick, honoring the output-rate throttle
-    // unless forced (used for the terminal end-of-stream tick).
+    // unless forced (used for the terminal end-of-stream tick). Returns false
+    // once nothing is reading the output.
     let emit_tick = |result: &rotaryclub::processing::TickResult,
                      phase_error_variance: Option<f32>,
                      bearing_stats: &mut CircularStats,
                      next_output_frame: &mut f64,
-                     force: bool| {
+                     force: bool|
+     -> std::io::Result<bool> {
         if let Some(ref bearing) = result.bearing {
             let adjusted_bearing =
                 (bearing.bearing_degrees + config.bearing.north_offset_degrees).rem_euclid(360.0);
@@ -297,7 +314,7 @@ fn run_processing_loop(
                 bearing_stats.update(adjusted_bearing);
             }
             if !force && (result.north_tick.sample_index as f64) < *next_output_frame {
-                return;
+                return Ok(true);
             }
             let adjusted_raw =
                 (bearing.raw_bearing + config.bearing.north_offset_degrees).rem_euclid(360.0);
@@ -318,11 +335,12 @@ fn run_processing_loop(
             // record (KN5R with a non-finite bearing); print nothing rather
             // than a blank line in a fixed-width stream.
             let line = formatter.format(&output);
-            if !line.is_empty() {
-                println!("{line}");
+            if !line.is_empty() && !print_line(&line)? {
+                return Ok(false);
             }
             *next_output_frame = result.north_tick.sample_index as f64 + output_interval_frames;
         }
+        Ok(true)
     };
 
     // Ctrl-C requests a clean exit from the loop rather than killing the
@@ -334,7 +352,7 @@ fn run_processing_loop(
         let _ = ctrlc::set_handler(move || interrupted.store(true, Ordering::SeqCst));
     }
 
-    while let Some(audio_data) = source.next_buffer()? {
+    'stream: while let Some(audio_data) = source.next_buffer()? {
         if interrupted.load(Ordering::SeqCst) {
             break;
         }
@@ -355,13 +373,15 @@ fn run_processing_loop(
 
         let phase_error_variance = processor.phase_error_variance();
         for result in &tick_results {
-            emit_tick(
+            if !emit_tick(
                 result,
                 phase_error_variance,
                 &mut bearing_stats,
                 &mut next_output_frame,
                 false,
-            );
+            )? {
+                break 'stream;
+            }
         }
 
         // Warn on a missing north reference — both before first acquisition
@@ -407,7 +427,7 @@ fn run_processing_loop(
             &mut bearing_stats,
             &mut next_output_frame,
             true,
-        );
+        )?;
     }
 
     if let Some(writer) = dump_writer {
