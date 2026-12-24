@@ -1,0 +1,252 @@
+#![cfg(target_os = "linux")]
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use rotaryclub::config::RdfConfig;
+use rotaryclub::simulation::{angle_error, circular_mean_degrees, generate_test_signal};
+
+const DEADLINE: Duration = Duration::from_secs(60);
+
+/// A default ALSA device that captures whatever is written to a pipe, and
+/// waits while the pipe is empty.
+struct PipeDevice {
+    dir: PathBuf,
+    alsa_config: PathBuf,
+    /// Also open for reading, so that an empty pipe blocks the device instead
+    /// of reporting the end.
+    pipe: File,
+}
+
+impl PipeDevice {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("rotaryclub_{name}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audio");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let alsa_config = dir.join("asound.conf");
+        std::fs::write(
+            &alsa_config,
+            format!(
+                "pcm.silence {{ type null }}\n\
+                 pcm.!default {{ type file slave.pcm silence file /dev/null infile \"{}\" format raw }}\n",
+                path.display()
+            ),
+        )
+        .unwrap();
+        let pipe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        Self {
+            dir,
+            alsa_config,
+            pipe,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rotaryclub"));
+        command.env("ALSA_CONFIG_PATH", &self.alsa_config);
+        command
+    }
+
+    fn play(&mut self, samples: &[f32]) {
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_ne_bytes()).collect();
+        self.pipe.write_all(&bytes).unwrap();
+    }
+
+    /// Closing the stream waits for ALSA, which may still be reading the
+    /// pipe, so the pipe has to close before the program can exit.
+    fn unplug(self) -> PathBuf {
+        self.dir
+    }
+}
+
+fn catches_sigint(pid: u32) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigCgt:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask & (1 << 1) != 0)
+}
+
+fn wait_until(child: &mut Child, mut done: impl FnMut(&Child) -> bool) -> bool {
+    let start = Instant::now();
+    while !done(child) {
+        if child.try_wait().unwrap().is_some() || start.elapsed() > DEADLINE {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+fn interrupt(child: &Child) {
+    Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+}
+
+#[test]
+fn test_ctrl_c_stops_capture_from_a_silent_device() {
+    let device = PipeDevice::new("silent");
+    let mut child = device
+        .command()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (line_tx, lines) = mpsc::channel();
+    let stderr = BufReader::new(child.stderr.take().unwrap());
+    let reader = std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            let _ = line_tx.send(line);
+        }
+    });
+
+    let ready = wait_until(&mut child, |child| catches_sigint(child.id()));
+    if ready {
+        interrupt(&child);
+    }
+
+    let mut log = Vec::new();
+    let mut interrupted = false;
+    while let Ok(line) = lines.recv_timeout(Duration::from_secs(10)) {
+        interrupted |= line.starts_with("Interrupted");
+        log.push(line);
+        if interrupted {
+            break;
+        }
+    }
+
+    let dir = device.unplug();
+    if !interrupted {
+        child.kill().ok();
+    }
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let log = log.join("\n");
+    assert!(ready, "capture did not start:\n{log}");
+    assert!(interrupted, "Ctrl-C was ignored:\n{log}");
+    assert!(status.success(), "{status}:\n{log}");
+}
+
+fn read_wav(path: &Path) -> Vec<f32> {
+    hound::WavReader::open(path)
+        .unwrap()
+        .into_samples::<f32>()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// The CSV records without their first column, the time of day.
+fn untimed_records(csv: &str) -> Vec<&str> {
+    csv.lines()
+        .skip(1)
+        .map(|line| line.split_once(',').unwrap().1)
+        .collect()
+}
+
+#[test]
+fn test_live_capture_matches_the_same_audio_from_a_file() {
+    const BEARING: f32 = 120.0;
+    // Enough to keep the device busy, and too few to fill the pipe or the
+    // program's capture queue, however slowly it runs.
+    const BLOCKS_IN_FLIGHT: usize = 4;
+
+    let config = RdfConfig::default();
+    // The device pads a short read, so it must be fed whole blocks.
+    let block = config.audio.buffer_size * 2;
+    let mut audio = generate_test_signal(
+        2.0,
+        config.audio.sample_rate,
+        config.doppler.expected_freq,
+        BEARING,
+    );
+    audio.truncate(audio.len() / block * block);
+
+    let mut device = PipeDevice::new("live");
+    let dump = device.dir.join("dump.wav");
+    let stdout = device.dir.join("stdout");
+    let stderr = device.dir.join("stderr");
+    let mut child = device
+        .command()
+        .args(["--format", "csv", "--dump-audio"])
+        .arg(&dump)
+        .stdout(File::create(&stdout).unwrap())
+        .stderr(File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+
+    let dumped_blocks =
+        || std::fs::metadata(&dump).map_or(0, |m| m.len() as usize / (block * size_of::<f32>()));
+    let mut captured = wait_until(&mut child, |child| catches_sigint(child.id()));
+    // The silence pushes the last of the audio through the dump's buffer.
+    let silence = vec![0.0; block * BLOCKS_IN_FLIGHT];
+    for (i, samples) in audio.chunks(block).chain(silence.chunks(block)).enumerate() {
+        captured = captured && wait_until(&mut child, |_| dumped_blocks() + BLOCKS_IN_FLIGHT > i);
+        if !captured {
+            break;
+        }
+        device.play(samples);
+    }
+    captured = captured && wait_until(&mut child, |_| dumped_blocks() * block >= audio.len());
+
+    if captured {
+        interrupt(&child);
+        // Unplugged any sooner, the device would run on with silence.
+        wait_until(&mut child, |_| {
+            std::fs::read_to_string(&stderr).is_ok_and(|log| log.contains("Interrupted"))
+        });
+    } else {
+        child.kill().ok();
+    }
+    let dir = device.unplug();
+    let status = child.wait().unwrap();
+    let log = std::fs::read_to_string(&stderr).unwrap();
+    assert!(captured, "capture stalled:\n{log}");
+    assert!(status.success(), "{status}:\n{log}");
+
+    assert!(
+        read_wav(&dump).starts_with(&audio),
+        "captured audio differs from what the device played:\n{log}"
+    );
+
+    let from_file = Command::new(env!("CARGO_BIN_EXE_rotaryclub"))
+        .args(["--format", "csv", "-i"])
+        .arg(&dump)
+        .output()
+        .unwrap();
+    let from_file = String::from_utf8(from_file.stdout).unwrap();
+    let live = std::fs::read_to_string(&stdout).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert_eq!(untimed_records(&live), untimed_records(&from_file));
+
+    let bearings: Vec<f32> = untimed_records(&live)
+        .iter()
+        .map(|record| record.split(',').next().unwrap().parse().unwrap())
+        .collect();
+    assert!(bearings.len() >= 15, "only {} bearings", bearings.len());
+    let mean = circular_mean_degrees(&bearings).unwrap();
+    assert!(
+        angle_error(mean, BEARING).abs() < 2.0,
+        "mean bearing {mean}, expected {BEARING}"
+    );
+}
