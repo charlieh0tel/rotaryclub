@@ -3,7 +3,7 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use hound::WavReader;
@@ -23,6 +23,12 @@ pub trait AudioSource: Send {
     fn take_dropped_frames(&mut self) -> usize {
         0
     }
+
+    /// When the first frame of the last buffer was captured, or None for a
+    /// recording, whose capture time is unknown.
+    fn captured_at(&self) -> Option<SystemTime> {
+        None
+    }
 }
 
 // ~700 ms of slack at the default 1024-sample buffers / 48 kHz before the
@@ -36,6 +42,7 @@ pub struct DeviceSource {
     // Gap (frames) that preceded the buffer returned by the last
     // next_buffer call, awaiting collection by take_dropped_frames.
     pending_gap_frames: usize,
+    captured_at: Option<SystemTime>,
     total_dropped_frames: u64,
     shutdown: Option<Arc<AtomicBool>>,
 }
@@ -52,6 +59,7 @@ impl DeviceSource {
             sample_rate: capture.sample_rate(),
             _capture: capture,
             pending_gap_frames: 0,
+            captured_at: None,
             total_dropped_frames: 0,
             shutdown: None,
         })
@@ -77,6 +85,7 @@ impl AudioSource for DeviceSource {
             }
             match self.rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(Ok(chunk)) => {
+                    self.captured_at = Some(chunk.captured_at);
                     if chunk.gap_before_frames > 0 {
                         self.pending_gap_frames = chunk.gap_before_frames;
                         self.total_dropped_frames += chunk.gap_before_frames as u64;
@@ -101,6 +110,10 @@ impl AudioSource for DeviceSource {
 
     fn take_dropped_frames(&mut self) -> usize {
         std::mem::take(&mut self.pending_gap_frames)
+    }
+
+    fn captured_at(&self) -> Option<SystemTime> {
+        self.captured_at
     }
 }
 

@@ -89,15 +89,13 @@ calls add jitter to the timestamps. The engine counts samples against the
 48 kHz crystal, good to about 50 ppm, and calls `utime` once a day as an
 anchor.
 
-We send emit time from the wall clock, so we differ on both counts. For a live
-display it hardly matters; for logging and post-processing it folds in the
-pipeline latency and the clock-call jitter.
+We send capture time too, but of the north tick the bearing was measured
+against rather than the end of a batch. Live, it comes from the sound device's
+own account of how old each buffer is, read against the system clock once per
+buffer, and the tick is placed within the buffer by counting samples.
 
-## What is still not matched
-
-The timestamp. Fixing it means carrying a capture time along each buffer
-rather than reading the clock at the point of emission, which is a change to
-the pipeline rather than to this formatter.
+A recording does not say when it was made, so for one the field holds
+milliseconds from its start.
 
 ## Telling a bearing from squelch noise
 

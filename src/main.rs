@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod output;
 
-use output::{BearingOutput, Formatter, OutputFormat, create_formatter};
+use output::{BearingOutput, Formatter, OutputFormat, OutputTime, create_formatter};
 use rotaryclub::audio::{AudioSource, DeviceSource, WavFileSource, list_input_devices};
 use rotaryclub::config::{
     BearingMethod, ChannelRole, NorthPulseEstimator, NorthTrackingMode, RdfConfig,
@@ -252,6 +252,32 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Where a buffer falls in the stream, and when it was captured if that is
+/// known.
+#[derive(Clone, Copy, Default)]
+struct BufferTime {
+    first_frame: u64,
+    captured_at: Option<jiff::Timestamp>,
+}
+
+impl BufferTime {
+    fn at_tick(&self, tick: &rotaryclub::rdf::NorthTick, sample_rate: u32) -> OutputTime {
+        let frame = tick.sample_index as f64 + tick.fractional_sample_offset as f64;
+        let rate = sample_rate as f64;
+        self.captured_at
+            .and_then(|at| {
+                // Negative for a tick held over from the buffer before.
+                let offset = (frame - self.first_frame as f64) / rate;
+                at.checked_add(jiff::SignedDuration::try_from_secs_f64(offset).ok()?)
+                    .ok()
+            })
+            .map_or(
+                OutputTime::FromStart((frame / rate).max(0.0)),
+                OutputTime::Clock,
+            )
+    }
+}
+
 struct ProcessingStats {
     bearing_stats: CircularStats,
     rotation_stats: Stats<f32>,
@@ -297,6 +323,7 @@ fn run_processing_loop(
     // unless forced (used for the terminal end-of-stream tick). Returns false
     // once nothing is reading the output.
     let emit_tick = |result: &rotaryclub::processing::TickResult,
+                     buffer_time: BufferTime,
                      phase_error_variance: Option<f32>,
                      bearing_stats: &mut CircularStats,
                      next_output_frame: &mut f64,
@@ -319,6 +346,7 @@ fn run_processing_loop(
             let adjusted_raw =
                 (bearing.raw_bearing + config.bearing.north_offset_degrees).rem_euclid(360.0);
             let output = BearingOutput {
+                time: buffer_time.at_tick(&result.north_tick, config.audio.sample_rate),
                 bearing: adjusted_bearing,
                 raw: adjusted_raw,
                 confidence: bearing.confidence,
@@ -352,11 +380,20 @@ fn run_processing_loop(
         let _ = ctrlc::set_handler(move || interrupted.store(true, Ordering::SeqCst));
     }
 
+    let mut buffer_time = BufferTime::default();
+    let mut next_frame: u64 = 0;
+
     'stream: while let Some(audio_data) = source.next_buffer()? {
         if interrupted.load(Ordering::SeqCst) {
             break;
         }
-        processor.advance_samples(source.take_dropped_frames());
+        let dropped_frames = source.take_dropped_frames();
+        processor.advance_samples(dropped_frames);
+        buffer_time = BufferTime {
+            first_frame: next_frame + dropped_frames as u64,
+            captured_at: source.captured_at().and_then(|at| at.try_into().ok()),
+        };
+        next_frame = buffer_time.first_frame + (audio_data.len() / 2) as u64;
 
         if let Some(writer) = dump_writer.as_mut() {
             writer.write_samples(&audio_data)?;
@@ -375,6 +412,7 @@ fn run_processing_loop(
         for result in &tick_results {
             if !emit_tick(
                 result,
+                buffer_time,
                 phase_error_variance,
                 &mut bearing_stats,
                 &mut next_output_frame,
@@ -423,6 +461,7 @@ fn run_processing_loop(
     for result in &final_ticks {
         emit_tick(
             result,
+            buffer_time,
             phase_error_variance,
             &mut bearing_stats,
             &mut next_output_frame,

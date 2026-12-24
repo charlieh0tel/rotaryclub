@@ -19,8 +19,11 @@ def load_and_prepare(source, min_confidence, max_uncertainty):
         return df, df
 
     if "ts" in df.columns:
-        df["ts"] = pd.to_datetime(df["ts"])
-        df["time_s"] = (df["ts"] - df["ts"].iloc[0]).dt.total_seconds()
+        if pd.api.types.is_numeric_dtype(df["ts"]):
+            df["time_s"] = df["ts"]
+        else:
+            df["ts"] = pd.to_datetime(df["ts"])
+            df["time_s"] = (df["ts"] - df["ts"].iloc[0]).dt.total_seconds()
 
     # An empty uncertainty means the tracker could not estimate one. Those
     # rows are dropped rather than kept: a bearing that made no claim about

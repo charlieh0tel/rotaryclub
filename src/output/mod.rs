@@ -19,6 +19,7 @@ pub enum OutputFormat {
 }
 
 pub struct BearingOutput {
+    pub time: OutputTime,
     pub bearing: f32,
     pub raw: f32,
     pub confidence: f32,
@@ -60,37 +61,74 @@ pub fn create_formatter(format: OutputFormat, verbose: bool) -> Box<dyn Formatte
     }
 }
 
-pub fn iso8601_timestamp() -> String {
-    Timestamp::now()
-        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string()
+/// When the north tick a bearing was measured against was captured.
+#[derive(Debug, Clone, Copy)]
+pub enum OutputTime {
+    /// Seconds from the start of a recording.
+    FromStart(f64),
+    /// Time of day, for live audio.
+    Clock(Timestamp),
 }
 
-pub fn timestamp_millis() -> u64 {
-    Timestamp::now().as_millisecond() as u64
+impl OutputTime {
+    fn millis(self) -> u64 {
+        match self {
+            Self::FromStart(secs) => (secs * 1000.0).round() as u64,
+            Self::Clock(at) => at.as_millisecond() as u64,
+        }
+    }
+}
+
+impl std::fmt::Display for OutputTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FromStart(secs) => write!(f, "{secs:.4}"),
+            Self::Clock(at) => write!(f, "{}", at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ")),
+        }
+    }
 }
 
 #[cfg(test)]
-mod timestamp_tests {
+mod time_tests {
+    use super::non_finite_tests::bad_output;
     use super::*;
 
-    #[test]
-    fn iso8601_shape() {
-        let ts = iso8601_timestamp();
-        let b = ts.as_bytes();
-        assert_eq!(b.len(), 24, "{ts}");
-        for (i, c) in [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')] {
-            assert_eq!(b[i], c, "{ts}");
+    fn output_at(time: OutputTime) -> BearingOutput {
+        BearingOutput {
+            time,
+            bearing: 90.0,
+            ..bad_output()
         }
-        assert_eq!(&ts[19..20], ".");
-        assert!(ts.ends_with('Z'), "{ts}");
     }
 
     #[test]
-    fn millis_agree_with_iso8601() {
-        let ms = timestamp_millis() as i64;
-        let parsed: Timestamp = iso8601_timestamp().parse().unwrap();
-        assert!((parsed.as_millisecond() - ms).abs() < 1000);
+    fn recordings_are_timed_from_their_start() {
+        let output = output_at(OutputTime::FromStart(61.25));
+        assert!(CsvFormatter.format(&output).starts_with("61.2500,90.0,"));
+        assert!(
+            JsonFormatter
+                .format(&output)
+                .starts_with(r#"{"ts":61.2500,"bearing":90.0,"#)
+        );
+        assert!(Kn5rFormatter.format(&output).ends_with("000000000061250"));
+    }
+
+    #[test]
+    fn live_audio_is_timed_by_the_clock() {
+        let output = output_at(OutputTime::Clock(
+            Timestamp::from_millisecond(1_663_117_493_011).unwrap(),
+        ));
+        assert!(
+            CsvFormatter
+                .format(&output)
+                .starts_with("2022-09-14T01:04:53.011Z,90.0,")
+        );
+        assert!(
+            JsonFormatter
+                .format(&output)
+                .starts_with(r#"{"ts":"2022-09-14T01:04:53.011Z","bearing":90.0,"#)
+        );
+        assert!(Kn5rFormatter.format(&output).ends_with("001663117493011"));
     }
 }
 
@@ -98,8 +136,9 @@ mod timestamp_tests {
 mod non_finite_tests {
     use super::*;
 
-    fn bad_output() -> BearingOutput {
+    pub(super) fn bad_output() -> BearingOutput {
         BearingOutput {
+            time: OutputTime::FromStart(0.0),
             bearing: f32::NAN,
             raw: f32::INFINITY,
             confidence: f32::NAN,
