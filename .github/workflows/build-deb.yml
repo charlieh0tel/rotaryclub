@@ -13,7 +13,8 @@ jobs:
     uses: charlieh0tel/deb-workflows/.github/workflows/rust-build-deb.yml@v1
     # Scoped to this job.  At workflow level it would also be granted to
     # the dispatch job below, which authenticates with its own PAT and
-    # writes nothing here.
+    # writes nothing here.  Needed even with release off: GitHub checks what
+    # the called workflow's jobs ask for, including the ones it skips.
     permissions:
       contents: write
     with:
@@ -22,6 +23,8 @@ jobs:
       # version too.
       toolchain: "1.98.1"
       build-deps: "libasound2-dev libdbus-1-dev"
+      # Published by the release job below, once the packages are known to run.
+      release: false
 
   # Packages must run on any CPU of their architecture, not just one like
   # the builder's. Emulating the oldest supported CPU turns a stray
@@ -59,8 +62,14 @@ jobs:
       - name: Process a recording
         run: ${{ matrix.qemu }} /usr/bin/rotaryclub -i data/doppler-test-2023-04-10-ft-70d.wav > /dev/null
 
-  update-apt-repo:
+  release:
     needs: [build-deb, baseline-cpu]
+    uses: charlieh0tel/deb-workflows/.github/workflows/release-debs.yml@v1
+    permissions:
+      contents: write
+
+  update-apt-repo:
+    needs: release
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
