@@ -7,14 +7,15 @@ This document describes how to create a new release of Rotary Club.
 Releases are automated via GitHub Actions. When you push a version
 tag, the workflow automatically:
 
-1. Builds release binaries for amd64 and arm64
-2. Runs tests to verify correctness
-3. Creates Debian packages (.deb) for both architectures
-4. Runs each package on an emulated baseline CPU
-5. Creates a GitHub release for the tag
-6. Attaches the .deb packages to the release
-7. Generates release notes from the merged pull requests
-8. Triggers the APT repository update
+1. Checks that the tag matches the version, is on `main`, and is new
+2. Builds release binaries for amd64 and arm64
+3. Runs tests to verify correctness
+4. Creates Debian packages (.deb) for both architectures
+5. Runs each package on an emulated baseline CPU
+6. Creates a GitHub release for the tag
+7. Attaches the .deb packages to the release
+8. Generates release notes from the merged pull requests
+9. Triggers the APT repository update
 
 ## Creating a Release
 
@@ -124,19 +125,34 @@ cargo build --release
 
 ## Troubleshooting
 
-### Release Already Exists
+### The Release Failed
 
-If you need to recreate a release:
+Never reuse a version once anything was published under it: people, or the
+APT repository, may already have the first package. Fix the problem and
+release the next patch version. The workflow refuses a tag that is already
+published.
+
+If the workflow failed before publishing (`gh release view v1.3.0` finds
+nothing), and the failure was a passing one such as a network error, run it
+again:
 
 ```bash
-# Delete the release (keeps the tag)
-gh release delete v1.3.0
+gh run rerun <run-id> --failed
+```
 
-# Delete the tag locally and remotely
+If it needs a fix, merge that to `main`, then move the unpublished tag:
+
+```bash
 git tag -d v1.3.0
 git push origin --delete v1.3.0
-
-# Recreate and push the tag to trigger the workflow again
+git switch main
+git pull --ff-only
 git tag v1.3.0
 git push origin v1.3.0
 ```
+
+### The Tag Was Refused
+
+The workflow stops before building if the tag does not match the version in
+`Cargo.toml`, or its commit is not on `main`. Delete the tag as above and
+tag the right commit.
