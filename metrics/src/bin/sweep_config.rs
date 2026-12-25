@@ -112,6 +112,7 @@ const STIMULUS_AXES: &[(&str, &str)] = &[
 const CONFIG_AXES: &[&str] = &[
     "audio.buffer_size",
     "bearing.confidence.drift_deg",
+    "bearing.confidence.min_signal_evidence",
     "bearing.smoothing_window",
     "doppler.method",
     "doppler.bandpass_taps",
@@ -148,6 +149,9 @@ fn apply_config(config: &mut RdfConfig, key: &str, value: &str) -> Result<bool> 
     match key {
         "audio.buffer_size" => config.audio.buffer_size = count()?,
         "bearing.confidence.drift_deg" => config.bearing.confidence.drift_deg = number()?,
+        "bearing.confidence.min_signal_evidence" => {
+            config.bearing.confidence.min_signal_evidence = number()?
+        }
         "bearing.smoothing_window" => config.bearing.smoothing_window = count()?,
         "doppler.method" => config.doppler.method = parse_enum::<BearingMethod>(value, key)?,
         "doppler.bandpass_taps" => config.doppler.bandpass_taps = count()?,

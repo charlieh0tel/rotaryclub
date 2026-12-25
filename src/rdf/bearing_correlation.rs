@@ -104,7 +104,8 @@ impl CorrelationBearingCalculator {
         }
 
         // Calculate confidence metrics
-        let mut metrics = self.calculate_metrics(north_tick, signal_power, correlation_magnitude);
+        let (mut metrics, signal_present) =
+            self.calculate_metrics(north_tick, signal_power, correlation_magnitude);
 
         // No signal-strength gate here. This method's signal strength is the
         // fraction of power that correlated with the reference, which falls
@@ -138,8 +139,7 @@ impl CorrelationBearingCalculator {
             bearing_degrees: smoothed_bearing,
             raw_bearing,
             confidence: metrics.score(self.base.confidence()),
-            signal_present: metrics.signal_strength
-                >= self.base.confidence().resolved_min_signal_strength(),
+            signal_present,
             metrics,
         })
     }
@@ -149,14 +149,14 @@ impl CorrelationBearingCalculator {
         north_tick: &NorthTick,
         signal_power: f32,
         correlation_magnitude: f32,
-    ) -> ConfidenceMetrics {
+    ) -> (ConfidenceMetrics, bool) {
         let n = self.base.work_buffer.len();
         if n < MIN_BUFFER_SAMPLES
             || !signal_power.is_finite()
             || !correlation_magnitude.is_finite()
             || signal_power < MIN_POWER_THRESHOLD
         {
-            return ConfidenceMetrics::default();
+            return (ConfidenceMetrics::default(), false);
         }
 
         // --- SNR Estimation ---
@@ -169,11 +169,8 @@ impl CorrelationBearingCalculator {
         let snr_db = power_to_db(correlated_power / noise_power);
 
         let omega = 2.0 * PI / north_tick.period.unwrap_or(f32::MAX);
-        let bearing_uncertainty_deg = bearing_uncertainty_deg(
-            snr_db,
-            self.base.effective_looks(correlated_power, omega),
-            north_tick,
-        );
+        let looks = self.base.effective_looks(correlated_power, omega);
+        let bearing_uncertainty_deg = bearing_uncertainty_deg(snr_db, looks, north_tick);
 
         // --- Signal Strength ---
         let signal_strength = if signal_power > MIN_SIGNAL_STRENGTH_POWER {
@@ -182,13 +179,14 @@ impl CorrelationBearingCalculator {
             0.0
         };
 
-        ConfidenceMetrics {
+        let metrics = ConfidenceMetrics {
             tone_peak: self.base.work_buffer.iter().copied().fold(0.0f32, f32::max),
             resultant_length: resultant_length_from_snr(snr_db),
             snr_db,
             signal_strength,
             bearing_uncertainty_deg,
-        }
+        };
+        (metrics, self.base.signal_present(snr_db, looks))
     }
 }
 
