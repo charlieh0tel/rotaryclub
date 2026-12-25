@@ -190,9 +190,9 @@ The KN5R sentence carries the same time in milliseconds.
 
     --north-estimator <NAME>     Sub-sample estimator for the reference pulse
                                  [energy-centroid (default) | amplitude-centroid
-                                  | hard-limiter]
-                                 The centroids resolve the pulse below one
-                                 sample; hard-limiter reports the peak index,
+                                  | phase | hard-limiter]
+                                 All but hard-limiter resolve the pulse below
+                                 one sample; hard-limiter reports the peak index,
                                  which is 12 degrees of bearing at 48 kHz.
 
 -s, --swap-channels              Swap left/right channels

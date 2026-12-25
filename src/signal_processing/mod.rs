@@ -17,6 +17,7 @@ pub use filter::Filter;
 pub use fir_bandpass::FirBandpass;
 pub use fir_core::FirFilterCore;
 pub use fir_highpass::FirHighpass;
+pub(crate) use fir_highpass::pulse_phase_offset;
 pub use moving_average::MovingAverage;
 pub use north_agc::NorthPulseAgc;
 pub use peak_detector::PeakDetector;

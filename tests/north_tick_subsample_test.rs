@@ -351,14 +351,14 @@ fn test_shipped_loop_bandwidth_bounds_acquisition_error() {
     );
 }
 
-/// Both centroids resolve the pulse below one sample.
+/// Every estimator but the hard limiter resolves the pulse below one sample.
 ///
-/// They are the same first moment, differing only in how weight is spread
-/// across the pulse, and the better of the two depends on the pulse shape the
-/// highpass leaves. Either must beat what a whole-sample peak index can do,
+/// The centroids are the same first moment, differing only in how weight is
+/// spread across the pulse, and the better of the two depends on the pulse
+/// shape the highpass leaves. Each must beat what a whole-sample peak index can do,
 /// which is the point of having an estimator at all.
 #[test]
-fn test_both_centroids_resolve_below_a_sample() {
+fn test_estimators_resolve_below_a_sample() {
     use rotaryclub::config::NorthPulseEstimator;
 
     let sample_rate = RdfConfig::default().audio.sample_rate as f32;
@@ -368,6 +368,7 @@ fn test_both_centroids_resolve_below_a_sample() {
     for estimator in [
         NorthPulseEstimator::AmplitudeCentroid,
         NorthPulseEstimator::EnergyCentroid,
+        NorthPulseEstimator::Phase,
     ] {
         let mut config = RdfConfig::default();
         config.north_tick.mode = NorthTrackingMode::Simple;
@@ -382,6 +383,32 @@ fn test_both_centroids_resolve_below_a_sample() {
         assert!(
             jitter <= 0.10,
             "{estimator:?}: jitter {jitter:.4} samples, no better than a whole-sample index"
+        );
+    }
+}
+
+/// At exactly 30 samples per rotation every pulse falls in the same place
+/// between samples, so no averaging removes the estimator's error there.
+#[test]
+fn test_phase_estimator_is_right_wherever_the_pulse_falls() {
+    use rotaryclub::config::NorthPulseEstimator;
+
+    let mut config = RdfConfig::default();
+    config.north_tick.mode = NorthTrackingMode::Simple;
+    config.north_tick.estimator = NorthPulseEstimator::Phase;
+    let amplitude = config.north_tick.expected_pulse_amplitude;
+    let num_samples = config.audio.sample_rate as usize / 2;
+
+    for tenth in 0..10 {
+        let start = 64.0 + tenth as f64 / 10.0;
+        let (signal, truth) = sinc_pulse_train(num_samples, start, 30.0, amplitude);
+        let ticks = track(&config, &signal, 512);
+        let errors = timing_errors(&ticks, &truth, 30.0);
+        let errors = settled(&errors);
+        let worst = errors.iter().fold(0.0f64, |acc, e| acc.max(e.abs()));
+        assert!(
+            !errors.is_empty() && worst <= 0.02,
+            "pulse at {start}: {worst:.4} samples off"
         );
     }
 }

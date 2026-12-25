@@ -2,11 +2,12 @@ use crate::config::{NorthPulseEstimator, NorthTickConfig};
 
 /// Ceiling on the estimator window as a fraction of one rotation, so it can
 /// never reach far enough to take in a neighbouring pulse.
-const MAX_CENTROID_HALF_WIDTH_FRACTION: f32 = 0.2;
+const MAX_HALF_WIDTH_FRACTION: f32 = 0.2;
+
 use crate::error::{RdfError, Result};
-use crate::signal_processing::FirHighpass;
 #[cfg(test)]
 use crate::signal_processing::db_to_amplitude;
+use crate::signal_processing::{FirHighpass, pulse_phase_offset};
 
 /// Validate the settings both trackers share.
 ///
@@ -296,20 +297,20 @@ pub(super) struct PeakTiming {
     pub peak_search_window_samples: usize,
 }
 
-/// Half-width of the window the estimator takes its moment over, in samples.
+/// Half-width of the window the estimator reads, in samples.
 ///
 /// Expressed in time by the estimator and converted here, so it means the
 /// same thing at any sample rate, and bounded well inside one rotation so the
 /// window can never reach a neighbouring pulse.
-pub(super) fn centroid_half_width(
+pub(super) fn estimator_half_width(
     estimator: NorthPulseEstimator,
     sample_rate: f32,
     nominal_period_samples: f32,
 ) -> usize {
-    if estimator.weight_exponent() == 0 {
+    if estimator == NorthPulseEstimator::HardLimiter {
         return 0;
     }
-    let ceiling = (nominal_period_samples * MAX_CENTROID_HALF_WIDTH_FRACTION).max(2.0) as usize;
+    let ceiling = (nominal_period_samples * MAX_HALF_WIDTH_FRACTION).max(2.0) as usize;
     let samples = (estimator.window_half_width_us() * 1e-6 * sample_rate).round() as usize;
     samples.clamp(1, ceiling)
 }
@@ -333,11 +334,12 @@ pub(super) fn estimate_fraction(
     peak_index: isize,
     estimator: NorthPulseEstimator,
     half_width: usize,
+    sample_rate: f32,
 ) -> f32 {
-    let exponent = estimator.weight_exponent();
-    if exponent == 0 {
+    if estimator == NorthPulseEstimator::HardLimiter {
         return 0.0;
     }
+    let exponent = estimator.weight_exponent();
     let clip = estimator.clips_negative();
 
     let sample_at = |index: isize| -> Option<f32> {
@@ -361,6 +363,11 @@ pub(super) fn estimate_fraction(
     let half = (half_width as isize).min(left_extent).min(right_extent);
     if half < 1 {
         return 0.0;
+    }
+    if estimator == NorthPulseEstimator::Phase {
+        return pulse_phase_offset(half, sample_rate, |offset| {
+            sample_at(peak_index + offset).unwrap_or(0.0) as f64
+        });
     }
     let mut weighted = 0.0f64;
     let mut total = 0.0f64;
@@ -424,7 +431,8 @@ pub(super) fn derive_peak_timing(
     threshold: f32,
     effective_pulse_amplitude: f32,
     estimator: NorthPulseEstimator,
-    centroid_half_width: usize,
+    estimator_half_width: usize,
+    sample_rate: f32,
 ) -> PeakTiming {
     let threshold_crossing_offset =
         highpass.threshold_crossing_offset(threshold, effective_pulse_amplitude);
@@ -438,11 +446,15 @@ pub(super) fn derive_peak_timing(
     // Referencing the delay compensation to that point keeps the emitted tick
     // time -- and any north-offset calibration against it -- unchanged when
     // the estimator changes.
-    let pulse_reference_offset = match estimator.weight_exponent() {
-        0 => peak_offset,
-        exponent => {
-            highpass.centroid_offset(centroid_half_width, exponent, estimator.clips_negative())
-        }
+    let pulse_reference_offset = match estimator {
+        NorthPulseEstimator::HardLimiter => peak_offset,
+        NorthPulseEstimator::Phase => highpass.phase_offset(estimator_half_width, sample_rate),
+        NorthPulseEstimator::AmplitudeCentroid | NorthPulseEstimator::EnergyCentroid => highpass
+            .centroid_offset(
+                estimator_half_width,
+                estimator.weight_exponent(),
+                estimator.clips_negative(),
+            ),
     };
 
     PeakTiming {

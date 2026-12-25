@@ -39,6 +39,7 @@ bearing = (phase_offset / 2π) × 360°
    arrival time is estimated below the sample grid.
    - **Energy centroid** (default): first moment weighted by sample value squared
    - **Amplitude centroid**: first moment weighted by sample value
+   - **Phase**: phase of the pulse at 11 kHz over ±5 samples
    - **Hard limiter**: the peak index alone, quantized to whole samples
 
    The two centroids differ only in how weight spreads across the pulse.
@@ -50,6 +51,15 @@ bearing = (phase_offset / 2π) × 360°
    the clipped energy centroid, which is not what ships: clipping helps an odd
    weighting exponent and harms an even one, and the energy centroid stopped
    clipping. The reversal with cutoff went with it.
+
+   A centroid's error depends on where the pulse falls between samples: 0.5 to
+   0.6 degrees peak to peak on the captures, against 0.2 to 0.3 for phase.
+   Phase also holds up better in noise. With white noise of 0.15 RMS on the
+   north channel and a clean Doppler tone, the simulated bearing error is 0.29
+   degrees against 0.62. The captures' north channels are far quieter than
+   that (0.0006), and there the two scatter alike. Phase reads the captures'
+   bearings 0.2 to 0.4 degrees higher, so recheck the north offset after
+   switching.
 4. Rotation tracking (configurable):
    - **DPLL mode** (default): Digital PLL locks onto rotation frequency for smooth tracking
    - **Simple mode**: Exponential smoothing of period measurements
@@ -99,7 +109,7 @@ highpass_cutoff: 1000.0 Hz, min_interval_ms: 0.6
 threshold_fraction: None  // resolved per gain control: 0.323 with the north
                           // AGC, 0.19361 without; Some(x) overrides both
 mode: Dpll  // or Simple
-estimator: EnergyCentroid  // or AmplitudeCentroid, HardLimiter
+estimator: EnergyCentroid  // or AmplitudeCentroid, Phase, HardLimiter
 max_coast_ms: 1000.0, gate_sigma: 3.0
 // DPLL tracking band: 1400-1650 Hz. min_interval_ms must stay shorter
 // than the period at frequency_max_hz; conflicting values are a config

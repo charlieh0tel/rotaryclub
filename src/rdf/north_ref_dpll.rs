@@ -7,8 +7,8 @@ use std::collections::VecDeque;
 use std::f32::consts::PI;
 
 use super::north_ref_common::{
-    QuietChannelWatch, centroid_half_width, derive_delay_compensation, derive_peak_timing,
-    detection_threshold, estimate_fraction, highpass_taps, preprocess_north_buffer, pulse_sample,
+    QuietChannelWatch, derive_delay_compensation, derive_peak_timing, detection_threshold,
+    estimate_fraction, estimator_half_width, highpass_taps, preprocess_north_buffer, pulse_sample,
     retain_tail, split_effective_time, validate_north_tick_config,
 };
 
@@ -226,7 +226,7 @@ pub struct DpllNorthTracker {
     peak_detector: PeakDetector,
     pulse_reference_offset: f32,
     estimator: NorthPulseEstimator,
-    centroid_half_width: usize,
+    estimator_half_width: usize,
     filter_tail_len: usize,
     /// How far back of the current position a detection can still surface,
     /// because the detector defers a crossing until its search window and
@@ -552,8 +552,8 @@ impl DpllNorthTracker {
             (config.expected_pulse_amplitude * gain).max(f32::EPSILON)
         };
         let nominal_period_samples = sample_rate / config.dpll.initial_frequency_hz.max(1.0);
-        let centroid_half_width =
-            centroid_half_width(config.estimator, sample_rate, nominal_period_samples);
+        let estimator_half_width =
+            estimator_half_width(config.estimator, sample_rate, nominal_period_samples);
         let threshold = detection_threshold(
             config.resolved_threshold_fraction(),
             effective_pulse_amplitude,
@@ -564,7 +564,8 @@ impl DpllNorthTracker {
             threshold,
             effective_pulse_amplitude,
             config.estimator,
-            centroid_half_width,
+            estimator_half_width,
+            sample_rate,
         );
 
         Ok(Self {
@@ -589,19 +590,20 @@ impl DpllNorthTracker {
                 // The estimator reads samples on both sides of the peak, and
                 // the peak can land at the end of the search window, so the
                 // detector must hold a crossing until that context exists.
-                detector.set_trailing_context(centroid_half_width);
+                detector.set_trailing_context(estimator_half_width);
                 detector
             },
             pulse_reference_offset: peak_timing.pulse_reference_offset,
             estimator: config.estimator,
-            centroid_half_width,
+            estimator_half_width,
             // A peak whose search window straddled a buffer boundary is
             // reported at a negative index in the next buffer. That index
             // reaches back by the search window plus the trailing context the
             // detector now waits for, and the estimator then reads a further
             // half-width before it.
-            filter_tail_len: 2 * centroid_half_width + peak_timing.peak_search_window_samples,
-            detector_deferral_samples: centroid_half_width + peak_timing.peak_search_window_samples,
+            filter_tail_len: 2 * estimator_half_width + peak_timing.peak_search_window_samples,
+            detector_deferral_samples: estimator_half_width
+                + peak_timing.peak_search_window_samples,
             last_tick_sample: None,
             phase: 0.0,
             frequency: omega,
@@ -688,7 +690,8 @@ impl DpllNorthTracker {
             &self.filter_buffer,
             rel,
             self.estimator,
-            self.centroid_half_width,
+            self.estimator_half_width,
+            self.sample_rate,
         );
         let (reported_sample, fractional_sample_offset) = split_effective_time(
             compensated_sample,
@@ -1030,7 +1033,8 @@ impl DpllNorthTracker {
                 &self.filter_buffer,
                 peak_idx,
                 self.estimator,
-                self.centroid_half_width,
+                self.estimator_half_width,
+                self.sample_rate,
             );
 
             let compensated_sample =
