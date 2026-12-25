@@ -29,12 +29,13 @@
 //! that nothing is detected, so gating purely on detections leaves it stuck at
 //! zero forever, which is what the first version of this did.
 //!
-//! The way out is that a pulse train and a noise floor look nothing alike. A
-//! 1.2-sample pulse every 30 has a peak twenty-five times its own mean
-//! absolute value; white noise in a buffer of a few hundred samples has a peak
-//! about four times its own. So before the first detection the gain adapts to
-//! the buffer peak, but only when the buffer looks like pulses by that measure,
-//! and a silent or noisy channel is left alone.
+//! The way out is that a pulse train and a noise floor look nothing alike.
+//! Every rotation holds one pulse, so the largest sample of a typical rotation
+//! stands far above the mean absolute value; in white noise it is about three
+//! times it. So until the loop locks the gain adapts to the median of those
+//! largest samples, but only when they stand out like pulses, and a silent or
+//! noisy channel is left alone. The largest sample of the whole buffer would
+//! not do: noise blurs it, and one click passes for a pulse train.
 
 use std::collections::VecDeque;
 
@@ -51,9 +52,13 @@ pub struct NorthPulseAgc {
     /// Weight given to a single gain step, from the time constant.
     alpha: f32,
     observations: u64,
-    /// Level implied by the last undetected buffer that looked like pulses,
-    /// awaiting confirmation by a second one; see observe_undetected.
-    undetected_candidate: Option<f32>,
+    /// Samples in one rotation, rounded up.
+    rotation_samples: usize,
+    /// Filtered audio heard while unlocked and not yet judged.
+    unlocked: Vec<f32>,
+    /// Level implied by the last unlocked stretch that looked like pulses,
+    /// awaiting confirmation by a second one; see observe_unlocked.
+    unlocked_candidate: Option<f32>,
 }
 
 /// Detected peaks kept for the median. Long enough that a run of noise
@@ -72,19 +77,24 @@ const ROBUST_WINDOW: usize = 64;
 /// a second.
 const OBSERVATIONS_BEFORE_FREEZE: u64 = 512;
 
-/// Peak over mean absolute value, above which a buffer is taken to hold
-/// pulses rather than noise. A pulse train at the shipped rate measures about
-/// 25 and white noise about 4.
-const PULSE_CREST_FACTOR: f32 = 10.0;
+/// How far the largest sample of a typical rotation must stand above the mean
+/// absolute value for the audio to be taken to hold pulses. White noise
+/// measures about 3, and a pulse five times the RMS of the noise about 5.
+const PULSE_PROMINENCE: f32 = 4.5;
+
+/// Rotations of audio judged at a time before the loop locks.
+const ROTATIONS_JUDGED: usize = 32;
 
 impl NorthPulseAgc {
     /// * `target_peak` - filtered peak amplitude to drive detections towards
     /// * `time_constant_secs` - how long the gain takes to settle
     /// * `pulse_rate_hz` - how often observations are expected to arrive
+    /// * `sample_rate` - of the audio passed to `observe_unlocked`
     pub fn new(
         target_peak: f32,
         time_constant_secs: f32,
         pulse_rate_hz: f32,
+        sample_rate: f32,
         min_gain: f32,
         max_gain: f32,
     ) -> Self {
@@ -99,7 +109,9 @@ impl NorthPulseAgc {
             recent: VecDeque::with_capacity(ROBUST_WINDOW),
             alpha: 1.0 - (-1.0 / observations_per_constant).exp(),
             observations: 0,
-            undetected_candidate: None,
+            rotation_samples: (sample_rate / pulse_rate_hz).ceil().max(1.0) as usize,
+            unlocked: Vec::new(),
+            unlocked_candidate: None,
         }
     }
 
@@ -153,47 +165,60 @@ impl NorthPulseAgc {
     /// arriving; it only reconsiders once what it settled on has demonstrably
     /// failed. The current gain is kept as the starting point, and the next
     /// observation is free to move it the whole way.
-    /// The undetected-buffer candidate is deliberately kept: unfreeze fires
-    /// on every quiet buffer, and clearing it here would reset the two-
-    /// buffer confirmation in observe_undetected before it could ever
-    /// complete.
+    /// The unlocked audio and candidate are deliberately kept: unfreeze fires
+    /// on every quiet buffer, and clearing them here would reset the
+    /// confirmation in observe_unlocked before it could ever complete.
     pub fn unfreeze(&mut self) {
         self.observations = 0;
         self.recent.clear();
     }
 
-    /// Note a buffer that has produced no detections.
+    /// Note audio heard while the loop is not locked.
     ///
-    /// Only useful before anything has ever been detected, and only acted on
-    /// when the buffer looks like a pulse train rather than a noise floor.
-    /// Once detections are arriving they are the better evidence and this does
-    /// nothing.
-    pub fn observe_undetected(&mut self, filtered: &[f32]) {
-        if self.observations > 0 || filtered.is_empty() {
+    /// Only acted on when it looks like a pulse train rather than a noise
+    /// floor. Once detections are being accepted they are the better evidence
+    /// and this does nothing.
+    pub fn observe_unlocked(&mut self, filtered: &[f32]) {
+        if self.observations > 0 {
             return;
         }
-        let peak = filtered.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
-        let mean_abs = filtered.iter().map(|s| s.abs()).sum::<f32>() / filtered.len() as f32;
-        if mean_abs <= f32::EPSILON || peak / mean_abs < PULSE_CREST_FACTOR {
-            self.undetected_candidate = None;
+        self.unlocked.extend_from_slice(filtered);
+        let judged = self.rotation_samples * ROTATIONS_JUDGED;
+        let whole = self.unlocked.len() / judged * judged;
+        let audio: Vec<f32> = self.unlocked.drain(..whole).collect();
+        // A gain found in one stretch applies from the next buffer, so the
+        // rest of this one is still referred back through the old gain.
+        let gain = self.gain.max(f32::EPSILON);
+        for stretch in audio.chunks(judged) {
+            self.judge_unlocked(stretch, gain);
+        }
+    }
+
+    fn judge_unlocked(&mut self, audio: &[f32], gain: f32) {
+        let mut peaks: Vec<f32> = audio
+            .chunks(self.rotation_samples)
+            .map(|rotation| rotation.iter().fold(0.0f32, |a, &b| a.max(b.abs())))
+            .collect();
+        peaks.sort_by(f32::total_cmp);
+        let peak = peaks[peaks.len() / 2];
+        let mean_abs = audio.iter().map(|s| s.abs()).sum::<f32>() / audio.len() as f32;
+        if mean_abs <= f32::EPSILON || peak / mean_abs < PULSE_PROMINENCE {
+            self.unlocked_candidate = None;
             return;
         }
         // Deliberately not counted as an observation: this is a guess at the
-        // level from an undetected buffer, and the first real detection should
-        // still be free to move the gain the whole way.
-        let level = peak / self.gain.max(f32::EPSILON);
-        // A single buffer is not enough: one noise impulse in an otherwise
-        // quiet buffer has exactly the crest factor of a pulse. A pulse
-        // train is periodic, so it shows the same level in consecutive
-        // buffers; demand two in a row within a factor of two before the
-        // gain moves.
-        if let Some(prev) = self.undetected_candidate
+        // level, and the first accepted detection should still be free to
+        // move the gain the whole way.
+        let level = peak / gain;
+        // The level of a real pulse train holds, so demand two stretches in a
+        // row within a factor of two before the gain moves.
+        if let Some(prev) = self.unlocked_candidate
             && level <= prev * 2.0
             && level >= prev * 0.5
         {
             self.gain = (self.target_peak / level).clamp(self.min_gain, self.max_gain);
         }
-        self.undetected_candidate = Some(level);
+        self.unlocked_candidate = Some(level);
     }
 
     /// Note the filtered peak of a detected pulse.
@@ -204,6 +229,7 @@ impl NorthPulseAgc {
         if self.frozen() || !filtered_peak.is_finite() || filtered_peak <= f32::EPSILON {
             return;
         }
+        self.unlocked.clear();
         // Referred back through the current gain, so what accumulates is a
         // property of the signal rather than of what the gain happened to be.
         let input_peak = filtered_peak / self.gain.max(f32::EPSILON);
