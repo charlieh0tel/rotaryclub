@@ -27,7 +27,7 @@ pub(super) fn validate_north_tick_config(config: &NorthTickConfig, sample_rate: 
     finite("gain_db", config.gain_db)?;
     if !(-60.0..=60.0).contains(&config.gain_db) {
         return Err(RdfError::Config(format!(
-            "north_tick.gain_db is {} dB, outside the supported -60 to 60; a gain this far              from unity usually means the wrong channel is being read",
+            "north_tick.gain_db is {} dB, outside the supported -60 to 60; a gain this far from unity usually means the wrong channel is being read",
             config.gain_db
         )));
     }
@@ -35,7 +35,7 @@ pub(super) fn validate_north_tick_config(config: &NorthTickConfig, sample_rate: 
     finite("expected_pulse_amplitude", config.expected_pulse_amplitude)?;
     if config.expected_pulse_amplitude <= 0.0 || config.expected_pulse_amplitude > 1.0 {
         return Err(RdfError::Config(format!(
-            "north_tick.expected_pulse_amplitude is {}, must be within (0, 1]; it is the              pulse height in full-scale units after gain",
+            "north_tick.expected_pulse_amplitude is {}, must be within (0, 1]; it is the pulse height in full-scale units after gain",
             config.expected_pulse_amplitude
         )));
     }
@@ -76,13 +76,13 @@ pub(super) fn validate_north_tick_config(config: &NorthTickConfig, sample_rate: 
     let nyquist = sample_rate / 2.0;
     if config.highpass_cutoff <= config.highpass_transition_hz {
         return Err(RdfError::Config(format!(
-            "north_tick.highpass_cutoff ({} Hz) must be above highpass_transition_hz ({} Hz),              or the stopband has no width",
+            "north_tick.highpass_cutoff ({} Hz) must be above highpass_transition_hz ({} Hz), or the stopband has no width",
             config.highpass_cutoff, config.highpass_transition_hz
         )));
     }
     if config.highpass_cutoff >= nyquist {
         return Err(RdfError::Config(format!(
-            "north_tick.highpass_cutoff is {} Hz, at or above the {} Hz Nyquist frequency for              a {} Hz sample rate; nothing would pass",
+            "north_tick.highpass_cutoff is {} Hz, at or above the {} Hz Nyquist frequency for a {} Hz sample rate; nothing would pass",
             config.highpass_cutoff, nyquist, sample_rate
         )));
     }
@@ -109,7 +109,7 @@ pub(super) fn validate_north_tick_config(config: &NorthTickConfig, sample_rate: 
     finite("min_interval_ms", config.min_interval_ms)?;
     if config.min_interval_ms <= 0.0 {
         return Err(RdfError::Config(format!(
-            "north_tick.min_interval_ms is {}, must be greater than 0; it is the              detector dead time and at 0 every noise peak is a candidate tick",
+            "north_tick.min_interval_ms is {}, must be greater than 0; it is the detector dead time and at 0 every noise peak is a candidate tick",
             config.min_interval_ms
         )));
     }
@@ -129,7 +129,7 @@ pub(super) fn validate_north_tick_config(config: &NorthTickConfig, sample_rate: 
         finite("agc.max_gain", config.agc.max_gain)?;
         if config.agc.min_gain <= 0.0 || config.agc.min_gain >= config.agc.max_gain {
             return Err(RdfError::Config(format!(
-                "north_tick.agc gain bounds are {}..{}; they must be positive and                  ordered, and the gain clamp panics on a reversed pair",
+                "north_tick.agc gain bounds are {}..{}; they must be positive and ordered, and the gain clamp panics on a reversed pair",
                 config.agc.min_gain, config.agc.max_gain
             )));
         }

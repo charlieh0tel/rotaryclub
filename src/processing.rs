@@ -75,7 +75,7 @@ impl RdfProcessor {
             }
             if agc.min_gain >= agc.max_gain {
                 return Err(crate::error::RdfError::Config(format!(
-                    "agc gain bounds are {}..{}; they must be ordered, and the gain                      clamp panics on a reversed pair",
+                    "agc gain bounds are {}..{}; they must be ordered, and the gain clamp panics on a reversed pair",
                     agc.min_gain, agc.max_gain
                 )));
             }

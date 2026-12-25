@@ -335,14 +335,6 @@ impl DpllNorthTracker {
         }
         self.seed_last_detection = Some(compensated_sample);
 
-        if std::env::var("RC_SEED_DEBUG").is_ok() {
-            eprintln!(
-                "SEED n={} last={:?} intervals={:?}",
-                self.seed_intervals.len(),
-                self.seed_last_detection,
-                self.seed_intervals
-            );
-        }
         if self.seed_cooldown > 0 {
             self.seed_cooldown -= 1;
             return;
@@ -404,17 +396,6 @@ impl DpllNorthTracker {
         }
         self.seed_armed = false;
         self.gate_reject_history = 0;
-        if std::env::var("RC_SEED_DEBUG").is_ok() {
-            eprintln!(
-                "JUMP at {} to {:.2} Hz (delta {:.4}, floor {:.4}, gate_inactive {}, mean {:.3})",
-                compensated_sample,
-                seed_omega * 48000.0 / (2.0 * PI),
-                delta,
-                SEED_MIN_STEP.max(noise_floor),
-                gate_inactive,
-                mean
-            );
-        }
         // Jump: frequency to the measurement, phase to zero at this
         // detection, and the lock statistics start over -- they described an
         // oscillator that no longer exists.
@@ -1075,9 +1056,6 @@ impl DpllNorthTracker {
             // starts a fresh measurement rather than trusting stale
             // intervals.
             if self.locked() {
-                if std::env::var("RC_SEED_DEBUG").is_ok() {
-                    eprintln!("SEED skipped: locked()");
-                }
                 self.seed_intervals.clear();
                 self.seed_last_detection = None;
                 self.seed_armed = false;
