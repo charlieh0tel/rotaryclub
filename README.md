@@ -237,8 +237,8 @@ The KN5R sentence carries the same time in milliseconds.
 cargo run --example audio_loopback      # Verify audio input
 cargo run --example filter_test         # Test DSP filters
 cargo run --example synthetic_rdf       # Test with generated signals
-cargo run --example compute_rotation    # Measure rotation frequency
-cargo run --example analyze_channels    # Identify which channel is which
+cargo run --example compute_rotation -- <file.wav>    # Measure rotation frequency
+cargo run --example analyze_channels -- <file.wav>    # Identify which channel is which
 ```
 
 ## Plotting
@@ -275,7 +275,7 @@ cargo build --release
 cargo test
 
 # Run north-tick timing gate (writes CSV + Markdown summary under target/timing-metrics/)
-python3 scripts/north_tick_timing_report.py ci --profile baseline
+python3 scripts/north_tick_timing_report.py ci
 
 # Baseline artifacts:
 # - target/timing-metrics/gate_north_tick.jsonl

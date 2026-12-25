@@ -71,8 +71,9 @@ struct Args {
     #[arg(long)]
     remove_dc: bool,
 
-    /// Dump audio to WAV file (stereo: left=doppler, right=north_tick)
-    #[arg(long)]
+    /// Directory to write the filtered audio of each file to, as
+    /// <name>_split.wav (stereo: left=doppler, right=north_tick)
+    #[arg(long, value_name = "DIR")]
     dump_audio: Option<PathBuf>,
 
     /// North tick input gain in dB (default: 0)

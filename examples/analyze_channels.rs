@@ -1,129 +1,64 @@
 use rotaryclub::audio::WavFileSource;
+use rotaryclub::config::RdfConfig;
 use std::env;
+
+const SECONDS: usize = 5;
+
+/// How far the largest step of a typical rotation stands above the average
+/// step. North pulses come once a rotation, so theirs is large, while a tone
+/// or noise gives 2 to 4. Steps rather than levels, so an offset or hum does
+/// not count.
+fn prominence(channel: &[f32], rotation: usize) -> f32 {
+    let steps: Vec<f32> = channel.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+    let mut peaks: Vec<f32> = steps
+        .chunks_exact(rotation)
+        .map(|steps| steps.iter().copied().fold(0.0, f32::max))
+        .collect();
+    peaks.sort_by(f32::total_cmp);
+    let mean = steps.iter().sum::<f32>() / steps.len().max(1) as f32;
+    match peaks.get(peaks.len() / 2) {
+        Some(peak) if mean > 0.0 => peak / mean,
+        _ => 0.0,
+    }
+}
+
+fn describe(name: &str, channel: &[f32], prominence: f32) {
+    let peak = channel.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+    let rms = (channel.iter().map(|x| x * x).sum::<f32>() / channel.len().max(1) as f32).sqrt();
+    println!("{name}: RMS {rms:.4}, peak {peak:.4}, pulse prominence {prominence:.1}");
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
-    if args.len() != 2 {
+    let [_, filename] = args.as_slice() else {
         eprintln!("Usage: {} <wav_file>", args[0]);
         std::process::exit(1);
-    }
+    };
 
-    let filename = &args[1];
     let (samples, sample_rate) = WavFileSource::read_all(filename)?;
-
-    println!("=== Channel Analysis ===");
-    println!("File: {}", filename);
-    println!("Sample rate: {} Hz", sample_rate);
-    println!("Channels: 2\n");
-
-    // Analyze first 5 seconds
-    let analyze_samples = (sample_rate * 5).min(samples.len() as u32 / 2) as usize;
-
-    let mut left: Vec<f32> = Vec::new();
-    let mut right: Vec<f32> = Vec::new();
-
-    for &[l, r] in samples[..analyze_samples * 2].as_chunks::<2>().0 {
-        left.push(l);
-        right.push(r);
-    }
-
+    let (left, right): (Vec<f32>, Vec<f32>) = samples
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .take(sample_rate as usize * SECONDS)
+        .map(|&[left, right]| (left, right))
+        .unzip();
     println!(
-        "Analyzing first {:.1} seconds...\n",
-        analyze_samples as f32 / sample_rate as f32
+        "First {:.1} s of {filename} at {sample_rate} Hz",
+        left.len() as f32 / sample_rate as f32
     );
+    let rotation = (sample_rate as f32 / RdfConfig::default().doppler.expected_freq).ceil();
+    let left_pulses = prominence(&left, rotation as usize);
+    let right_pulses = prominence(&right, rotation as usize);
+    describe("Left", &left, left_pulses);
+    describe("Right", &right, right_pulses);
 
-    // Calculate RMS
-    let left_rms = (left.iter().map(|x| x * x).sum::<f32>() / left.len() as f32).sqrt();
-    let right_rms = (right.iter().map(|x| x * x).sum::<f32>() / right.len() as f32).sqrt();
-
-    // Calculate peak
-    let left_peak = left.iter().map(|x| x.abs()).fold(0.0f32, |a, b| a.max(b));
-    let right_peak = right.iter().map(|x| x.abs()).fold(0.0f32, |a, b| a.max(b));
-
-    // Count zero crossings (rough frequency check)
-    let left_crossings = count_crossings(&left);
-    let right_crossings = count_crossings(&right);
-
-    // Count pulses (rapid changes above threshold)
-    let left_pulses = count_pulses(&left, 0.3);
-    let right_pulses = count_pulses(&right, 0.3);
-
-    println!("LEFT Channel:");
-    println!("  RMS: {:.4}", left_rms);
-    println!("  Peak: {:.4}", left_peak);
-    println!(
-        "  Zero crossings: {} ({:.1} Hz apparent)",
-        left_crossings,
-        left_crossings as f32 / 5.0
-    );
-    println!("  Pulses detected: {}\n", left_pulses);
-
-    println!("RIGHT Channel:");
-    println!("  RMS: {:.4}", right_rms);
-    println!("  Peak: {:.4}", right_peak);
-    println!(
-        "  Zero crossings: {} ({:.1} Hz apparent)",
-        right_crossings,
-        right_crossings as f32 / 5.0
-    );
-    println!("  Pulses detected: {}\n", right_pulses);
-
-    println!("Analysis:");
-
-    // Doppler tone should have:
-    // - Higher RMS (continuous signal)
-    // - Many zero crossings (~500-600 Hz)
-    // - Fewer distinct pulses
-
-    // North tick should have:
-    // - Lower RMS (sparse pulses)
-    // - Fewer zero crossings
-    // - Clear pulse count (~500-600 pulses in 5 seconds)
-
-    if left_crossings > right_crossings * 2 && left_rms > right_rms {
-        println!(
-            "  LEFT appears to be DOPPLER TONE (continuous ~{}Hz signal)",
-            left_crossings / 5
-        );
-        println!("  RIGHT appears to be NORTH TICK (pulse train)");
-        println!("\n  Current config: Doppler=Left, NorthTick=Right ✓ CORRECT");
-    } else if right_crossings > left_crossings * 2 && right_rms > left_rms {
-        println!(
-            "  RIGHT appears to be DOPPLER TONE (continuous ~{}Hz signal)",
-            right_crossings / 5
-        );
-        println!("  LEFT appears to be NORTH TICK (pulse train)");
-        println!("\n  Current config: Doppler=Left, NorthTick=Right ✗ SWAPPED!");
-        println!("  Change to: Doppler=Right, NorthTick=Left");
+    if right_pulses > 1.5 * left_pulses {
+        println!("North pulses are on the right, as rotaryclub expects.");
+    } else if left_pulses > 1.5 * right_pulses {
+        println!("North pulses are on the left: run rotaryclub with --swap-channels.");
     } else {
-        println!("  Unable to clearly identify channel roles");
-        println!("  Both channels have similar characteristics");
+        println!("Neither channel stands out as the north pulses.");
     }
-
     Ok(())
-}
-
-fn count_crossings(signal: &[f32]) -> usize {
-    signal
-        .windows(2)
-        .filter(|w| w[0] < 0.0 && w[1] > 0.0)
-        .count()
-}
-
-fn count_pulses(signal: &[f32], threshold: f32) -> usize {
-    let mut count = 0;
-    let mut in_pulse = false;
-
-    for &sample in signal {
-        if sample.abs() > threshold {
-            if !in_pulse {
-                count += 1;
-                in_pulse = true;
-            }
-        } else {
-            in_pulse = false;
-        }
-    }
-
-    count
 }
