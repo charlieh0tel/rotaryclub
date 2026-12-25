@@ -1,11 +1,86 @@
-//! Argument parsing shared by the CLI and GUI binaries.
+//! Argument parsing shared by the binaries.
 //!
-//! These live in the library so the two binaries cannot drift: the GUI once
+//! These live in the library so the binaries cannot drift: the GUI once
 //! carried its own bare `f32` for `--north-offset`, which rejected negative
 //! offsets at the parser and accepted NaN — the exact pair of failures the
 //! CLI's parser exists to prevent.
 
+use crate::config::{
+    BearingMethod, ChannelRole, NorthPulseEstimator, NorthTrackingMode, RdfConfig,
+    RotationFrequency,
+};
 use std::path::{Path, PathBuf};
+
+/// Options that set up the processing, the same in every binary.
+#[derive(clap::Args, Debug)]
+pub struct ProcessingArgs {
+    /// Bearing calculation method
+    #[arg(short = 'm', long, value_enum, default_value = "correlation")]
+    pub method: BearingMethod,
+
+    /// North tick tracking mode
+    #[arg(short = 'n', long, value_enum, default_value = "dpll")]
+    pub north_mode: NorthTrackingMode,
+
+    /// North pulse sub-sample estimator
+    #[arg(long, value_enum, default_value = "energy-centroid")]
+    pub north_estimator: NorthPulseEstimator,
+
+    /// Rotation frequency (e.g., "1602", "1602hz", "624us")
+    #[arg(long)]
+    pub rotation: Option<RotationFrequency>,
+
+    /// Swap left/right channels
+    #[arg(short = 's', long)]
+    pub swap_channels: bool,
+
+    /// Remove DC offset from audio
+    #[arg(long)]
+    pub remove_dc: bool,
+
+    /// Turn the north pulses over, if they arrive upside down
+    #[arg(long)]
+    pub invert_north: bool,
+
+    /// North tick input gain in dB
+    #[arg(long, default_value = "0", allow_negative_numbers = true)]
+    pub north_tick_gain: f32,
+
+    /// Increase output verbosity (-v for info, -vv for debug, -vvv for trace)
+    #[arg(short = 'v', long, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+}
+
+impl ProcessingArgs {
+    /// The default configuration with these options applied.
+    ///
+    /// `remove_dc` is not part of a configuration; it goes to the processor.
+    pub fn config(&self) -> RdfConfig {
+        let mut config = RdfConfig::default();
+        config.doppler.method = self.method;
+        config.north_tick.mode = self.north_mode;
+        config.north_tick.estimator = self.north_estimator;
+        if let Some(rotation) = self.rotation {
+            config.apply_rotation(rotation);
+        }
+        config.north_tick.gain_db = self.north_tick_gain;
+        config.audio.invert_north = self.invert_north;
+        if self.swap_channels {
+            config.audio.doppler_channel = ChannelRole::Right;
+            config.audio.north_tick_channel = ChannelRole::Left;
+        }
+        config
+    }
+
+    pub fn log_level(&self) -> log::LevelFilter {
+        match self.verbose {
+            0 => log::LevelFilter::Warn,
+            1 => log::LevelFilter::Info,
+            2 => log::LevelFilter::Debug,
+            _ => log::LevelFilter::Trace,
+        }
+    }
+}
 
 /// Reject a non-finite north offset.
 ///
@@ -72,6 +147,48 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Program {
+        #[command(flatten)]
+        processing: ProcessingArgs,
+    }
+
+    fn config_from(options: &[&str]) -> RdfConfig {
+        Program::try_parse_from(std::iter::once(&"program").chain(options))
+            .unwrap_or_else(|e| panic!("{options:?}: {e}"))
+            .processing
+            .config()
+    }
+
+    #[test]
+    fn no_options_give_the_default_configuration() {
+        assert_eq!(
+            format!("{:?}", config_from(&[])),
+            format!("{:?}", RdfConfig::default())
+        );
+    }
+
+    #[test]
+    fn options_reach_the_configuration() {
+        let config = config_from(&[
+            "--rotation",
+            "1650",
+            "--swap-channels",
+            "--invert-north",
+            "--north-tick-gain",
+            "-3",
+            "--north-estimator",
+            "phase",
+        ]);
+        assert_eq!(config.doppler.expected_freq, 1650.0);
+        assert_eq!(config.audio.doppler_channel, ChannelRole::Right);
+        assert_eq!(config.audio.north_tick_channel, ChannelRole::Left);
+        assert!(config.audio.invert_north);
+        assert_eq!(config.north_tick.gain_db, -3.0);
+        assert_eq!(config.north_tick.estimator, NorthPulseEstimator::Phase);
+    }
 
     #[test]
     fn north_offset_accepts_negative_rejects_non_finite() {

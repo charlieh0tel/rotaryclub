@@ -4,10 +4,8 @@ use serde::Serialize;
 use std::path::PathBuf;
 
 use rotaryclub::audio::{AudioSource, WavFileSource};
-use rotaryclub::config::{
-    BearingMethod, ChannelRole, NorthPulseEstimator, NorthTrackingMode, RdfConfig,
-    RotationFrequency,
-};
+use rotaryclub::cli::ProcessingArgs;
+use rotaryclub::config::RdfConfig;
 use rotaryclub::processing::RdfProcessor;
 use rotaryclub::rdf::NorthTick;
 use rotaryclub::stats::CircularStats;
@@ -16,6 +14,9 @@ use rotaryclub::stats::CircularStats;
 #[command(name = "analyze_wav")]
 #[command(about = "Analyze WAV files for pseudo-Doppler RDF statistics", long_about = None)]
 struct Args {
+    #[command(flatten)]
+    processing: ProcessingArgs,
+
     /// WAV files to analyze
     #[arg(required = true)]
     files: Vec<PathBuf>,
@@ -23,30 +24,6 @@ struct Args {
     /// Output format: text, csv, json
     #[arg(short = 'f', long, value_enum, default_value = "text")]
     format: OutputFormat,
-
-    /// Swap left/right channels
-    #[arg(short = 's', long)]
-    swap_channels: bool,
-
-    /// Increase output verbosity
-    #[arg(short = 'v', long, action = clap::ArgAction::Count)]
-    verbose: u8,
-
-    /// North tracking mode: simple, dpll
-    #[arg(short = 'n', long, value_enum, default_value = "dpll")]
-    north_mode: NorthTrackingMode,
-
-    /// North pulse sub-sample estimator
-    #[arg(long, value_enum, default_value = "energy-centroid")]
-    north_estimator: NorthPulseEstimator,
-
-    /// Bearing calculation method: correlation, zero-crossing
-    #[arg(short = 'm', long, value_enum, default_value = "correlation")]
-    method: BearingMethod,
-
-    /// Rotation frequency (e.g., "1602.564", "624us")
-    #[arg(long)]
-    rotation: Option<RotationFrequency>,
 
     /// Bandpass filter lower cutoff in Hz (default derived from rotation)
     #[arg(long)]
@@ -68,22 +45,10 @@ struct Args {
     #[arg(long, default_value = "0.5")]
     trim_threshold: f32,
 
-    /// Remove DC offset from audio
-    #[arg(long)]
-    remove_dc: bool,
-
     /// Directory to write the filtered audio of each file to, as
     /// <name>_split.wav (stereo: left=doppler, right=north_tick)
     #[arg(long, value_name = "DIR")]
     dump_audio: Option<PathBuf>,
-
-    /// Turn the north pulses over, if they arrive upside down
-    #[arg(long)]
-    invert_north: bool,
-
-    /// North tick input gain in dB (default: 0)
-    #[arg(long, default_value = "0")]
-    north_tick_gain: f32,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -164,22 +129,12 @@ struct TrimmedRange {
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    let log_level = match args.verbose {
-        0 => "warn",
-        1 => "info",
-        2 => "debug",
-        _ => "trace",
-    };
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(log_level)).init();
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or(args.processing.log_level().as_str()),
+    )
+    .init();
 
-    let mut config = RdfConfig::default();
-    config.doppler.method = args.method;
-    config.north_tick.mode = args.north_mode;
-    config.north_tick.estimator = args.north_estimator;
-    if let Some(rotation) = args.rotation {
-        config.apply_rotation(rotation);
-    }
-
+    let mut config = args.processing.config();
     // Explicit bandpass flags override the (possibly rotation-derived)
     // defaults.
     if let Some(low) = args.bandpass_low {
@@ -187,14 +142,6 @@ fn main() -> anyhow::Result<()> {
     }
     if let Some(high) = args.bandpass_high {
         config.doppler.bandpass_high = high;
-    }
-
-    config.north_tick.gain_db = args.north_tick_gain;
-    config.audio.invert_north = args.invert_north;
-
-    if args.swap_channels {
-        config.audio.doppler_channel = ChannelRole::Right;
-        config.audio.north_tick_channel = ChannelRole::Left;
     }
 
     let trim_opts = if args.auto_trim {
@@ -214,7 +161,7 @@ fn main() -> anyhow::Result<()> {
                 &config,
                 args.no_bearing,
                 trim_opts.as_ref(),
-                args.remove_dc,
+                args.processing.remove_dc,
                 args.dump_audio.as_deref(),
             )
         })

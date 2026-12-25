@@ -9,10 +9,8 @@ mod output;
 
 use output::{BearingOutput, Formatter, OutputFormat, OutputTime, create_formatter};
 use rotaryclub::audio::{AudioSource, DeviceSource, WavFileSource, list_input_devices};
-use rotaryclub::config::{
-    BearingMethod, ChannelRole, NorthPulseEstimator, NorthTrackingMode, RdfConfig,
-    RotationFrequency,
-};
+use rotaryclub::cli::ProcessingArgs;
+use rotaryclub::config::RdfConfig;
 use rotaryclub::processing::RdfProcessor;
 use rotaryclub::stats::CircularStats;
 
@@ -20,25 +18,8 @@ use rotaryclub::stats::CircularStats;
 #[command(name = "rotaryclub")]
 #[command(about = "Pseudo Doppler Radio Direction Finding", long_about = None)]
 struct Args {
-    /// Bearing calculation method
-    #[arg(short = 'm', long, value_enum, default_value = "correlation")]
-    method: BearingMethod,
-
-    /// North tick tracking mode
-    #[arg(short = 'n', long, value_enum, default_value = "dpll")]
-    north_mode: NorthTrackingMode,
-
-    /// North pulse sub-sample estimator
-    #[arg(long, value_enum, default_value = "energy-centroid")]
-    north_estimator: NorthPulseEstimator,
-
-    /// Rotation frequency (e.g., "1602", "1602hz", "624us")
-    #[arg(long)]
-    rotation: Option<RotationFrequency>,
-
-    /// Swap left/right channels
-    #[arg(short = 's', long)]
-    swap_channels: bool,
+    #[command(flatten)]
+    processing: ProcessingArgs,
 
     /// Output rate in Hz
     #[arg(short = 'r', long, default_value = "10.0", value_parser = rotaryclub::cli::parse_output_rate)]
@@ -49,10 +30,6 @@ struct Args {
           allow_negative_numbers = true)]
     north_offset: f32,
 
-    /// Increase output verbosity (-v for info, -vv for debug, -vvv for trace)
-    #[arg(short = 'v', long, action = clap::ArgAction::Count)]
-    verbose: u8,
-
     /// Output format
     #[arg(short = 'f', long, value_enum, default_value = "text")]
     format: OutputFormat,
@@ -61,21 +38,9 @@ struct Args {
     #[arg(short = 'i', long)]
     input: Option<PathBuf>,
 
-    /// Remove DC offset from audio
-    #[arg(long)]
-    remove_dc: bool,
-
     /// Dump audio to WAV file (stereo: left=doppler, right=north_tick)
     #[arg(long)]
     dump_audio: Option<PathBuf>,
-
-    /// Turn the north pulses over, if they arrive upside down
-    #[arg(long)]
-    invert_north: bool,
-
-    /// North tick input gain in dB (default: 0)
-    #[arg(long, default_value = "0")]
-    north_tick_gain: f32,
 
     /// Select input device: a name from --list-devices, or part of a name or
     /// description, taking the first match that works
@@ -123,33 +88,16 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Configure logging based on verbosity
-    let log_level = match args.verbose {
-        0 => "warn",
-        1 => "info",
-        2 => "debug",
-        _ => "trace",
-    };
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(log_level)).init();
+
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or(args.processing.log_level().as_str()),
+    )
+    .init();
 
     // Apply CLI arguments to config
-    let mut config = RdfConfig::default();
-    config.doppler.method = args.method;
-    config.north_tick.mode = args.north_mode;
-    config.north_tick.estimator = args.north_estimator;
+    let mut config = args.processing.config();
     config.bearing.output_rate_hz = args.output_rate;
     config.bearing.north_offset_degrees = args.north_offset;
-
-    if let Some(rotation) = args.rotation {
-        config.apply_rotation(rotation);
-    }
-
-    config.north_tick.gain_db = args.north_tick_gain;
-    config.audio.invert_north = args.invert_north;
-
-    if args.swap_channels {
-        config.audio.doppler_channel = ChannelRole::Right;
-        config.audio.north_tick_channel = ChannelRole::Left;
-    }
 
     // The dump writer truncates its path on creation, so pointing it at the
     // input would destroy the recording being read -- the reader is already
@@ -170,7 +118,7 @@ fn main() -> anyhow::Result<()> {
     // rate; this early pass costs one throwaway construction and stops a
     // config error from lighting the microphone first -- the stream used to
     // start capturing and then die on the same error moments later.
-    rotaryclub::RdfProcessor::new(&config, args.remove_dc, true).map(drop)?;
+    rotaryclub::RdfProcessor::new(&config, args.processing.remove_dc, true).map(drop)?;
 
     let interrupted = Arc::new(AtomicBool::new(false));
 
@@ -221,7 +169,7 @@ fn main() -> anyhow::Result<()> {
 
     status!("Processing...");
 
-    let formatter = create_formatter(args.format, args.verbose >= 1);
+    let formatter = create_formatter(args.format, args.processing.verbose >= 1);
     if let Some(header) = formatter.header()
         && !print_line(header)?
     {
@@ -233,7 +181,7 @@ fn main() -> anyhow::Result<()> {
         config,
         formatter,
         is_file_input,
-        args.remove_dc,
+        args.processing.remove_dc,
         args.dump_audio.as_deref(),
         interrupted,
     )?;
