@@ -3,12 +3,15 @@
 
 There is one limit policy, applied mechanically, so the numbers cannot rot
 into archaeology: for a max-direction accuracy metric the limit is the worst
-measured row (value plus three inflated standard errors) times 1.5; for a
+measured row (value plus three inflated standard errors) times 1.2; for a
 false-positive rate it is the worst plus 0.01; for a min-direction rate it is
 the best-case floor minus 0.02. Timing columns are excluded -- their limits
 carry measured cross-session host variance and are set by hand where they
 live. Limits at or above 180 degrees are physical-maximum exemptions and are
-preserved.
+preserved. Any other bearing limit stays below what random bearings would
+score, since one above it could not fail.
+
+The bearing and pipeline gates get one limit per buffer size, in a list.
 
 Usage:
     scripts/rederive_limits.py north  <gate_north_tick.jsonl>
@@ -38,6 +41,7 @@ GATES = {
     },
     "bearing": {
         "key": ("method", "scenario"),
+        "per_buffer": True,
         "max_metrics": [
             "mean_abs_bearing_error_deg",
             "p95_abs_bearing_error_deg",
@@ -47,6 +51,7 @@ GATES = {
     },
     "pipeline": {
         "key": ("north_mode", "bearing_method", "scenario"),
+        "per_buffer": True,
         "max_metrics": [
             "false_positive_rate",
             "mean_abs_bearing_error_deg",
@@ -61,6 +66,11 @@ GATES = {
 
 RATE_METRICS = {"false_positive_rate"}
 PHYSICAL_MAX_DEG = 180.0
+# What bearings spread evenly around the circle would score.
+RANDOM_BEARINGS = {
+    "mean_abs_bearing_error_deg": 90.0,
+    "p95_abs_bearing_error_deg": 171.0,
+}
 
 
 def sig(value: float, figures: int = 3) -> float:
@@ -73,6 +83,17 @@ def sig(value: float, figures: int = 3) -> float:
     return ceil(value / factor) * factor
 
 
+def max_limit(metric: str, need: float) -> float:
+    if metric.startswith("max_abs_bearing") and need >= PHYSICAL_MAX_DEG * 0.97:
+        # A bound the data already brushes against 180 cannot fail; declare
+        # the physical maximum and let the support check's exemption handle it.
+        return 181.0
+    if metric in RATE_METRICS:
+        return round(need + 0.01, 4)
+    limit = round(max(sig(need * 1.2), 0.02), 4)
+    return max(need, min(limit, RANDOM_BEARINGS.get(metric, limit)))
+
+
 def main() -> int:
     gate = GATES[sys.argv[1]]
     rows = []
@@ -82,12 +103,15 @@ def main() -> int:
             if record.get("kind") != "meta":
                 rows.append(record)
 
-    worst: dict[tuple, dict[str, float]] = defaultdict(dict)
+    per_buffer = gate.get("per_buffer", False)
+    worst: dict[tuple, dict[int, dict[str, float]]] = defaultdict(
+        lambda: defaultdict(dict)
+    )
     for row in rows:
         key = tuple(row[k] for k in gate["key"])
         draws = row.get("draws", 1) or 1
         inflation = 1 + 1 / math.sqrt(2 * max(draws - 1, 1)) if draws > 1 else 1.0
-        cell = worst[key]
+        cell = worst[key][int(row["buffer_size"]) if per_buffer else 0]
         for metric in gate["max_metrics"]:
             se = float(row.get(f"{metric}_se", 0) or 0)
             value = float(row[metric]) + 3 * se * inflation
@@ -99,24 +123,15 @@ def main() -> int:
 
     print("BASELINE_LIMITS = {")
     for key in sorted(worst):
-        cell = worst[key]
+        cells = [cell for _, cell in sorted(worst[key].items())]
         key_repr = ", ".join(f'"{part}"' for part in key)
         print(f"    ({key_repr}): {{")
         for metric in gate["min_metrics"]:
-            limit = max(0.0, cell[metric] - 0.02)
-            print(f'        "{metric}": {round(limit, 3)},')  # noqa: B907
+            limits = [round(max(0.0, cell[metric] - 0.02), 3) for cell in cells]
+            print(f'        "{metric}": {limits if per_buffer else limits[0]},')
         for metric in gate["max_metrics"]:
-            need = cell[metric]
-            if metric.startswith("max_abs_bearing") and need >= PHYSICAL_MAX_DEG * 0.97:
-                # A bound the data already brushes against 180 cannot fail;
-                # declare the physical maximum and let the support check's
-                # exemption handle it.
-                limit = 181.0
-            elif metric in RATE_METRICS:
-                limit = round(need + 0.01, 4)
-            else:
-                limit = round(max(sig(need * 1.5), 0.02), 4)
-            print(f'        "{metric}": {limit},')
+            limits = [max_limit(metric, cell[metric]) for cell in cells]
+            print(f'        "{metric}": {limits if per_buffer else limits[0]},')
         print("    },")
     print("}")
     return 0

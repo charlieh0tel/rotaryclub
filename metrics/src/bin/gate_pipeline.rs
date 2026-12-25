@@ -5,7 +5,7 @@ use rotaryclub::simulation::noise_at as deterministic_noise_at;
 use std::f32::consts::PI;
 use std::time::Instant;
 
-const BUFFER_SIZES: &[usize] = &[128, 256, 512];
+const BUFFER_SIZES: &[usize] = &[128, 256, 512, 1024];
 const ITERATIONS: usize = 180;
 const WARMUP_ITERATIONS: usize = 24;
 const TICK_MATCH_TOLERANCE_SAMPLES: f32 = 2.0;
