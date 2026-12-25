@@ -153,3 +153,20 @@ fn test_output_rate_is_kept_when_rotations_do_not_divide_it() {
     let rate = lines / SECONDS;
     assert!((950.0..=1001.0).contains(&rate), "{rate} lines a second");
 }
+
+#[test]
+fn test_closed_error_output_does_not_stop_the_run() {
+    let path = std::env::temp_dir().join(format!("rotaryclub_err_{}.wav", std::process::id()));
+    rotaryclub::save_wav(path.to_str().unwrap(), &test_signal(48_000), 48_000).unwrap();
+    let (reader, closed) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_rotaryclub"))
+        .arg("-i")
+        .arg(&path)
+        .stderr(closed)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(output.status.success(), "{}", output.status);
+    assert!(!output.stdout.is_empty());
+}
