@@ -218,7 +218,8 @@ The KN5R sentence carries the same time in milliseconds.
     --remove-dc                  Remove DC offset from audio
 
     --dump-audio <PATH>          Dump captured audio to WAV file; over about 3 hours, it
-                                 continues in numbered files (name-2.wav, ...)
+                                 continues in numbered files (name-2.wav, ...).
+                                 Lost audio is replaced by silence
 
     --north-tick-gain <DB>       North tick input gain in dB [default: 0]
 

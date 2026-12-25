@@ -52,6 +52,14 @@ impl WavStreamWriter {
         Ok(())
     }
 
+    /// Stand in for lost audio, so that what follows keeps its time.
+    pub fn write_silence(&mut self, frames: usize) -> Result<(), hound::Error> {
+        for _ in 0..frames * 2 {
+            self.write_sample(0.0)?;
+        }
+        Ok(())
+    }
+
     /// Write one buffer of split stereo channels, interleaving left/right.
     pub fn write_stereo(&mut self, left: &[f32], right: &[f32]) -> Result<(), hound::Error> {
         for (&l, &r) in left.iter().zip(right.iter()) {
