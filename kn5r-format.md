@@ -77,7 +77,7 @@ process died" has only the magnitude to go on.
 
 **The rate is 20 Hz.** The engine divides each second into twenty batch
 sections — `20 constant #batch-buf-sections` — and sends one sentence per
-section. Our default was 10 and is now 20.
+section. Ours is 10 by default; `--output-rate 20` matches it.
 
 **The timestamp is capture time, not emit time**, and specifically the *end*
 of the batch section the bearing was measured over:

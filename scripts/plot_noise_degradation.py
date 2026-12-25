@@ -6,7 +6,7 @@ Reads CSV data from stdin (from noise_analysis binary) and creates
 a 4-panel plot showing error vs different noise parameters.
 
 Usage:
-    cargo run --release --bin noise_analysis --features test-utils | python scripts/plot_noise_degradation.py
+    cargo run --release --bin noise_analysis --features simulation | python scripts/plot_noise_degradation.py
 """
 
 import csv

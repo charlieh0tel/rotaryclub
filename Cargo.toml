@@ -4,6 +4,7 @@ version = "5.0.0"
 # Not published today. Delete this line when it should be.
 publish = false
 edition = "2024"
+default-run = "rotaryclub"
 authors = ["Christopher Hoover <ch@murgatroid.com>"]
 license = "Apache-2.0"
 description = "Pseudo-Doppler Radio Direction Finding system"

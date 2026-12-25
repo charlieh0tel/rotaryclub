@@ -3,11 +3,13 @@
 set -o errexit
 set -o nounset
 
-# Filtering thresholds (0.0-1.0)
-MIN_CONFIDENCE=${MIN_CONFIDENCE:-0.1}
-MIN_COHERENCE=${MIN_COHERENCE:-0.1}
+# Run from this directory. Plotting needs pandas and matplotlib.
 
-PLOT_ARGS="--min-confidence $MIN_CONFIDENCE --min-coherence $MIN_COHERENCE"
+# Smallest confidence (0.0-1.0) and largest uncertainty (degrees) to plot
+MIN_CONFIDENCE=${MIN_CONFIDENCE:-0.1}
+MAX_UNCERTAINTY=${MAX_UNCERTAINTY:-12}
+
+PLOT_ARGS="--min-confidence $MIN_CONFIDENCE --max-uncertainty $MAX_UNCERTAINTY"
 
 for f in ../data/*.wav; do
   name=$(basename "$f" .wav)
@@ -20,7 +22,7 @@ for f in ../data/*.wav; do
   cargo run --release -- -i "$f" -m zero-crossing -f csv 2>"${name}_zc.log" > "${name}_zc.csv"
 
   echo "  Generating plot..."
-  python3 ../scripts/plot_bearings.py $PLOT_ARGS \
+  python3 ../scripts/plot_bearings.py $PLOT_ARGS --no-show \
     --correlation "${name}_corr.csv" \
     --zero-crossing "${name}_zc.csv" \
     --output "${name}.png"
