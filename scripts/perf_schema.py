@@ -55,6 +55,24 @@ def summarize_rows(
     return summary
 
 
+def limits_for_buffer(
+    limits: Mapping[str, float | list[float]],
+    buffer_sizes: Sequence[int],
+    buffer_size: object,
+) -> dict[str, float]:
+    """One row's limits, from a table that lists them per buffer size.
+
+    A longer buffer averages more, so its errors are smaller. Under one limit
+    set by the shortest buffer, the default size could triple its error
+    unnoticed.
+    """
+    index = buffer_sizes.index(int(str(buffer_size)))
+    return {
+        name: value[index] if isinstance(value, list) else value
+        for name, value in limits.items()
+    }
+
+
 def evaluate_row_against_limits(
     row: Mapping[str, str],
     limits: Mapping[str, float],
