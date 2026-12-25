@@ -208,7 +208,8 @@ The KN5R sentence carries the same time in milliseconds.
 -f, --format <FORMAT>            Output format [default: text]
                                  [text | kn5r | json | csv]
 
--i, --input <INPUT>              Input WAV file (default: live device capture)
+-i, --input <INPUT>              Input WAV file, stereo, 12 kHz or faster
+                                 (default: live device capture)
 
 -v, --verbose                    Increase logging (-v=info, -vv=debug, -vvv=trace)
 

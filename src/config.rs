@@ -221,7 +221,10 @@ pub struct DopplerConfig {
     pub bandpass_low: f32,
     /// Bandpass filter upper cutoff in Hz
     pub bandpass_high: f32,
-    /// Number of FIR bandpass filter taps (must be odd, default: 127)
+    /// Length of the FIR bandpass filter, in taps at 48 kHz (default: 1023).
+    ///
+    /// Other sample rates get as many taps as last as long, so that the
+    /// filter is the same one.
     pub bandpass_taps: usize,
     /// Bandpass filter transition bandwidth in Hz (default: 100.0)
     pub bandpass_transition_hz: f32,

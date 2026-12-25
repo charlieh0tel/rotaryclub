@@ -36,12 +36,23 @@ pub struct RdfProcessor {
     filtered_north: Vec<f32>,
 }
 
+/// Below this a rotation spans too few samples: at 11025 Hz even a clean
+/// signal gives no usable bearing.
+const MIN_SAMPLE_RATE: u32 = 12_000;
+
 impl RdfProcessor {
     pub fn new(config: &RdfConfig, remove_dc: bool, compute_bearings: bool) -> Result<Self> {
         if config.audio.buffer_size == 0 {
             return Err(crate::error::RdfError::Config(
                 "audio.buffer_size is 0, must be at least 1".into(),
             ));
+        }
+        if config.audio.sample_rate < MIN_SAMPLE_RATE {
+            return Err(crate::error::RdfError::Config(format!(
+                "the audio runs at {} Hz; at least {MIN_SAMPLE_RATE} Hz is needed to time the \
+                 north pulses",
+                config.audio.sample_rate
+            )));
         }
         // The doppler AGC clamps to these bounds and f32::clamp panics on a
         // reversed or NaN pair -- at the first loud buffer, not here, unless

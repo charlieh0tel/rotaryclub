@@ -6,7 +6,10 @@ use rotaryclub::rdf::{
     BearingCalculator, CorrelationBearingCalculator, NorthTick, ZeroCrossingBearingCalculator,
 };
 use rotaryclub::simulation::noise_at as deterministic_noise_at;
-use rotaryclub::simulation::{angle_error, circular_mean_degrees, generate_test_signal};
+use rotaryclub::simulation::{
+    SignalImpairment, angle_error, circular_mean_degrees, generate_impaired_signal,
+    generate_test_signal,
+};
 use std::f32::consts::PI;
 
 fn make_north_tick(samples_per_rotation: f32) -> NorthTick {
@@ -1588,4 +1591,55 @@ fn test_signal_present_ignores_volume() {
             );
         }
     }
+}
+
+/// Each rate must start, as some used to hang the filter design, and measure
+/// as well as the rest.
+#[test]
+fn test_bearings_hold_across_sample_rates() {
+    const BEARING: f32 = 200.0;
+    let check = |sample_rate: u32, method: BearingMethod| {
+        let mut config = RdfConfig::default();
+        config.audio.set_sample_rate(sample_rate);
+        config.doppler.method = method;
+        let signal = generate_impaired_signal(
+            1.5,
+            sample_rate,
+            config.doppler.expected_freq,
+            |_| BEARING,
+            SignalImpairment::at_passband_ratio(0.8),
+        );
+        let errors: Vec<f32> = RdfProcessor::new(&config, false, true)
+            .expect("processor")
+            .process_signal(&signal)
+            .iter()
+            .filter(|result| result.north_tick.sample_index > sample_rate as usize / 2)
+            .filter_map(|result| result.bearing)
+            .map(|bearing| angle_error(bearing.raw_bearing, BEARING))
+            .collect();
+        assert!(errors.len() > 1000, "{sample_rate} Hz: {}", errors.len());
+        let rms = (errors.iter().map(|e| e * e).sum::<f32>() / errors.len() as f32).sqrt();
+        assert!(
+            rms < 20.0,
+            "{method:?} at {sample_rate} Hz: rms error {rms}"
+        );
+    };
+    std::thread::scope(|scope| {
+        for sample_rate in [12_000, 16_000, 22_050, 32_000, 44_100, 96_000, 192_000] {
+            for method in [BearingMethod::Correlation, BearingMethod::ZeroCrossing] {
+                scope.spawn(move || check(sample_rate, method));
+            }
+        }
+    });
+}
+
+#[test]
+fn test_sample_rate_too_low_is_refused() {
+    let mut config = RdfConfig::default();
+    config.audio.set_sample_rate(11_025);
+    let error = RdfProcessor::new(&config, false, true)
+        .err()
+        .expect("11025 Hz accepted")
+        .to_string();
+    assert!(error.contains("11025 Hz"), "{error}");
 }
