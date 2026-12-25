@@ -1,27 +1,19 @@
-use crate::config::{NorthPulseEstimator, NorthTickConfig};
+use crate::config::NorthTickConfig;
 use crate::constants::FREQUENCY_EPSILON;
 use crate::error::Result;
 use crate::rdf::NorthTick;
-use crate::signal_processing::{FirHighpass, PeakDetector, db_to_amplitude};
+use crate::signal_processing::db_to_amplitude;
 use std::f32::consts::PI;
 
-use super::north_ref_common::{
-    QuietChannelWatch, derive_delay_compensation, derive_peak_timing, detection_threshold,
-    estimate_fraction, estimator_half_width, highpass_taps, preprocess_north_buffer, pulse_sample,
-    retain_tail, split_effective_time, validate_north_tick_config,
-};
+use super::north_ref_common::{split_effective_time, validate_north_tick_config};
+use super::pulse_finder::{PeakSearch, PulseFinder};
 
 const PERIOD_SMOOTHING_FACTOR: f32 = 0.1;
 const MIN_TICK_SPACING_FRACTION: f32 = 0.75;
 
 pub struct SimpleNorthTracker {
     gain: f32,
-    highpass: FirHighpass,
-    peak_detector: PeakDetector,
-    pulse_reference_offset: f32,
-    estimator: NorthPulseEstimator,
-    estimator_half_width: usize,
-    filter_tail_len: usize,
+    pulses: PulseFinder,
     nominal_period_samples: f32,
     last_tick_sample: Option<u64>,
     /// Sub-sample position of the last tick, so the period estimate is not
@@ -33,43 +25,20 @@ pub struct SimpleNorthTracker {
     period_variance: Option<f32>,
     /// Intervals measured so far, so a variance is not reported off one.
     intervals_seen: usize,
-    sample_counter: u64,
     sample_rate: f32,
-    filter_buffer: Vec<f32>,
-    // Filtered samples preceding filter_buffer, for estimator windows that
-    // straddle a buffer boundary.
-    filter_tail: Vec<f32>,
-    quiet_watch: QuietChannelWatch,
-    threshold: f32,
 }
 
 impl SimpleNorthTracker {
     pub fn new(config: &NorthTickConfig, sample_rate: f32) -> Result<Self> {
         validate_north_tick_config(config, sample_rate)?;
 
-        let min_samples = (config.min_interval_ms / 1000.0 * sample_rate) as usize;
         let gain = db_to_amplitude(config.gain_db);
 
-        let highpass = FirHighpass::new(
-            config.highpass_cutoff,
-            sample_rate,
-            highpass_taps(config, sample_rate),
-            config.highpass_transition_hz,
-        )?;
-
-        let effective_pulse_amplitude = (config.expected_pulse_amplitude * gain).max(f32::EPSILON);
-        let nominal_period_samples = sample_rate / config.dpll.initial_frequency_hz.max(1.0);
-        let estimator_half_width =
-            estimator_half_width(config.estimator, sample_rate, nominal_period_samples);
         // No AGC here by design, so the level presented to the filter is the
         // configured expectation times the static gain, and the threshold
         // follows it. That keeps the fraction meaning the same thing in both
         // trackers without giving this one any machinery it does not have.
-        let threshold = detection_threshold(
-            config.resolved_threshold_fraction(),
-            effective_pulse_amplitude,
-            &highpass,
-        );
+        let effective_pulse_amplitude = (config.expected_pulse_amplitude * gain).max(f32::EPSILON);
         // The dead time blanks 96 percent of a rotation, and the detector
         // keeps the first crossing in it. At any real noise level a trigger
         // arrives roughly once per rotation, opens the window, and masks the
@@ -81,60 +50,28 @@ impl SimpleNorthTracker {
         // noise trigger is barely over it, so the pulse wins whenever both
         // are in the window. Shortening the dead time instead was measured
         // and is worse: it admits more triggers than it saves.
-        let arbitration_window = min_samples;
-        let peak_timing = derive_peak_timing(
-            &highpass,
-            threshold,
-            effective_pulse_amplitude,
-            config.estimator,
-            estimator_half_width,
+        let pulses = PulseFinder::new(
+            config,
             sample_rate,
-        );
+            effective_pulse_amplitude,
+            PeakSearch::DeadTime,
+        )?;
         let nominal_period_samples = if config.dpll.initial_frequency_hz > FREQUENCY_EPSILON {
             sample_rate / config.dpll.initial_frequency_hz
         } else {
-            min_samples as f32
+            (config.min_interval_ms / 1000.0 * sample_rate).floor()
         };
 
         Ok(Self {
             gain,
-            highpass,
-            peak_detector: {
-                let mut detector = PeakDetector::with_peak_search_window(
-                    threshold,
-                    min_samples,
-                    arbitration_window,
-                );
-                // The estimator reads samples on both sides of the peak, and
-                // the peak can land at the end of the search window, so the
-                // detector must hold a crossing until that context exists.
-                detector.set_trailing_context(estimator_half_width);
-                detector
-            },
-            pulse_reference_offset: peak_timing.pulse_reference_offset,
-            estimator: config.estimator,
-            estimator_half_width,
-            // A peak whose search window straddled a buffer boundary is
-            // reported at a negative index in the next buffer. That index
-            // reaches back by the search window plus the trailing context the
-            // detector now waits for, and the estimator then reads a further
-            // half-width before it.
-            filter_tail_len: 2 * estimator_half_width + arbitration_window,
+            pulses,
             nominal_period_samples,
             last_tick_sample: None,
             last_tick_fraction: 0.0,
             samples_per_rotation: None,
             period_variance: None,
             intervals_seen: 0,
-            sample_counter: 0,
             sample_rate,
-            filter_buffer: Vec::new(),
-            filter_tail: Vec::new(),
-            quiet_watch: QuietChannelWatch::new(
-                sample_rate,
-                config.dpll.initial_frequency_hz.max(1.0),
-            ),
-            threshold,
         })
     }
 
@@ -169,12 +106,7 @@ impl SimpleNorthTracker {
     /// Advance the sample clock over lost samples so tick indices after a
     /// capture gap stay on the real timeline.
     pub fn advance_samples(&mut self, samples: usize) {
-        self.sample_counter += samples as u64;
-        self.peak_detector.reset_continuity();
-        self.filter_tail.clear();
-        // The delay line holds pre-gap audio that no longer adjoins what
-        // follows it.
-        self.highpass.reset();
+        self.pulses.advance_samples(samples);
         // Don't measure the first post-gap interval across the gap: it would
         // fold the whole gap into the period EMA and yank the estimate.
         self.last_tick_sample = None;
@@ -183,17 +115,15 @@ impl SimpleNorthTracker {
     /// Emit a final tick for a crossing whose search window was still
     /// pending at end-of-stream.
     pub fn finish(&mut self) -> Vec<NorthTick> {
-        let Some((rel, _amp)) = self.peak_detector.flush() else {
+        let Some(pulse) = self.pulses.finish() else {
             return Vec::new();
         };
-        let delay = derive_delay_compensation(&self.highpass, self.pulse_reference_offset);
-        let compensated_sample = pulse_sample(self.sample_counter, rel, delay.delay_samples);
         if let Some(last) = self.last_tick_sample {
             let period_reference = self
                 .samples_per_rotation
                 .unwrap_or(self.nominal_period_samples);
             let min_spacing = period_reference * MIN_TICK_SPACING_FRACTION;
-            if (compensated_sample.saturating_sub(last) as f32) < min_spacing {
+            if (pulse.sample.saturating_sub(last) as f32) < min_spacing {
                 return Vec::new();
             }
         }
@@ -201,21 +131,9 @@ impl SimpleNorthTracker {
             .samples_per_rotation
             .map(|p| 2.0 * PI / p)
             .unwrap_or(0.0);
-        // The estimator's sub-sample refinement applies here exactly as on
-        // the normal path.
-        let estimator_fraction = estimate_fraction(
-            &self.filter_tail,
-            &self.filter_buffer,
-            rel,
-            self.estimator,
-            self.estimator_half_width,
-            self.sample_rate,
-        );
-        let (reported_sample, fractional_sample_offset) = split_effective_time(
-            compensated_sample,
-            delay.fractional_sample_offset + estimator_fraction,
-        );
-        self.last_tick_sample = Some(compensated_sample);
+        let (reported_sample, fractional_sample_offset) =
+            split_effective_time(pulse.sample, pulse.offset);
+        self.last_tick_sample = Some(pulse.sample);
         vec![NorthTick {
             sample_index: reported_sample,
             period: self.samples_per_rotation,
@@ -229,42 +147,11 @@ impl SimpleNorthTracker {
     }
 
     pub fn process_buffer(&mut self, buffer: &[f32]) -> Vec<NorthTick> {
-        preprocess_north_buffer(
-            &mut self.filter_buffer,
-            buffer,
-            self.gain,
-            &mut self.highpass,
-        );
+        let pulses = self.pulses.process_buffer(buffer, self.gain);
+        let mut ticks = Vec::with_capacity(pulses.len());
 
-        let peaks = self.peak_detector.find_all_peaks(&self.filter_buffer);
-
-        let strongest = peaks.iter().fold(0.0f32, |acc, (_, amp)| acc.max(*amp));
-        self.quiet_watch
-            .note_detections(peaks.len(), strongest, self.threshold);
-        self.quiet_watch
-            .advance(&self.filter_buffer, self.threshold);
-
-        let delay = derive_delay_compensation(&self.highpass, self.pulse_reference_offset);
-
-        let mut ticks = Vec::with_capacity(peaks.len());
-
-        for (peak_idx, _amplitude) in peaks {
-            let estimator_fraction = estimate_fraction(
-                &self.filter_tail,
-                &self.filter_buffer,
-                peak_idx,
-                self.estimator,
-                self.estimator_half_width,
-                self.sample_rate,
-            );
-            // Compensate for FIR filter delay: the filtered output at peak_idx
-            // corresponds to an input pulse that occurred earlier by the
-            // configured delay compensation. peak_idx can be slightly
-            // negative when its search window completed across a buffer
-            // boundary.
-            let compensated_sample =
-                pulse_sample(self.sample_counter, peak_idx, delay.delay_samples);
-
+        for pulse in pulses {
+            let compensated_sample = pulse.sample;
             if let Some(last) = self.last_tick_sample {
                 let period_reference = self
                     .samples_per_rotation
@@ -276,10 +163,8 @@ impl SimpleNorthTracker {
                 }
             }
 
-            let (reported_sample, fractional_sample_offset) = split_effective_time(
-                compensated_sample,
-                delay.fractional_sample_offset + estimator_fraction,
-            );
+            let (reported_sample, fractional_sample_offset) =
+                split_effective_time(compensated_sample, pulse.offset);
 
             // Update rotation period estimate with exponential averaging
             if let Some(last) = self.last_tick_sample {
@@ -366,13 +251,6 @@ impl SimpleNorthTracker {
                 + (reported_sample as i64 - compensated_sample as i64) as f32;
         }
 
-        retain_tail(
-            &mut self.filter_tail,
-            &self.filter_buffer,
-            self.filter_tail_len,
-        );
-
-        self.sample_counter += buffer.len() as u64;
         ticks
     }
 
@@ -387,7 +265,7 @@ impl SimpleNorthTracker {
 
     /// Samples since a north pulse was last detected.
     pub fn samples_since_detection(&self) -> usize {
-        self.quiet_watch.samples_since_detection()
+        self.pulses.samples_since_detection()
     }
 
     pub fn phase_error_variance(&self) -> Option<f32> {
@@ -395,7 +273,7 @@ impl SimpleNorthTracker {
     }
 
     pub fn filtered_buffer(&self) -> &[f32] {
-        &self.filter_buffer
+        self.pulses.filtered()
     }
 }
 

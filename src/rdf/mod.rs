@@ -7,6 +7,7 @@ pub mod north_ref;
 mod north_ref_common;
 mod north_ref_dpll;
 mod north_ref_simple;
+mod pulse_finder;
 
 pub use bearing::{BearingCalculator, BearingMeasurement, ConfidenceMetrics};
 pub use bearing_correlation::CorrelationBearingCalculator;
