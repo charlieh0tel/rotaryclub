@@ -9,6 +9,7 @@ use rotaryclub::config::{
     RotationFrequency,
 };
 use rotaryclub::processing::RdfProcessor;
+use rotaryclub::rdf::NorthTick;
 use rotaryclub::stats::CircularStats;
 
 #[derive(Parser, Debug)]
@@ -104,17 +105,17 @@ struct StatsSummary {
 }
 
 impl StatsSummary {
-    fn from_stats(stats: &Stats<f32>) -> Option<Self> {
+    fn from_stats(stats: &Stats<f64>) -> Option<Self> {
         if stats.count == 0 {
             return None;
         }
         Some(Self {
             count: stats.count,
-            mean: stats.mean,
-            std_dev: stats.std_dev,
-            min: stats.min,
-            max: stats.max,
-            range: stats.max - stats.min,
+            mean: stats.mean as f32,
+            std_dev: stats.std_dev as f32,
+            min: stats.min as f32,
+            max: stats.max as f32,
+            range: (stats.max - stats.min) as f32,
         })
     }
 
@@ -259,12 +260,24 @@ fn analyze_file(
 }
 
 struct CollectedTick {
-    sample_index: usize,
+    /// In samples from the start of the file.
+    time: f64,
     lock_quality: Option<f32>,
     period: Option<f32>,
     frequency: Option<f32>,
     bearing: Option<f32>,
     phase_error_variance: Option<f32>,
+}
+
+fn tick_time(tick: &NorthTick) -> f64 {
+    tick.sample_index as f64 + tick.fractional_sample_offset as f64
+}
+
+/// The time between two ticks, or None if it spans ticks that were missed.
+fn rotation_interval(earlier: &CollectedTick, later: &CollectedTick) -> Option<f64> {
+    let interval = later.time - earlier.time;
+    let period = later.period? as f64;
+    (interval < 1.5 * period).then_some(interval)
 }
 
 struct StableRegion {
@@ -366,7 +379,7 @@ fn analyze_file_impl(
 
         for result in tick_results {
             collected_ticks.push(CollectedTick {
-                sample_index: result.north_tick.sample_index,
+                time: tick_time(&result.north_tick),
                 lock_quality: result.north_tick.lock_quality,
                 period: result.north_tick.period,
                 frequency: processor.rotation_frequency(),
@@ -383,7 +396,7 @@ fn analyze_file_impl(
     }
     for result in final_ticks {
         collected_ticks.push(CollectedTick {
-            sample_index: result.north_tick.sample_index,
+            time: tick_time(&result.north_tick),
             lock_quality: result.north_tick.lock_quality,
             period: result.north_tick.period,
             frequency: processor.rotation_frequency(),
@@ -418,29 +431,29 @@ fn analyze_file_impl(
     };
 
     // Compute statistics on the selected range
-    let mut rotation_stats: Stats<f32> = Stats::new();
-    let mut lock_quality_stats: Stats<f32> = Stats::new();
+    let mut rotation_stats: Stats<f64> = Stats::new();
+    let mut lock_quality_stats: Stats<f64> = Stats::new();
     let mut bearing_stats = CircularStats::new();
-    let mut raw_period_stats: Stats<f32> = Stats::new();
-    let mut dpll_period_stats: Stats<f32> = Stats::new();
+    let mut raw_period_stats: Stats<f64> = Stats::new();
+    let mut dpll_period_stats: Stats<f64> = Stats::new();
     let mut last_phase_error_variance: Option<f32> = None;
-    let mut last_sample_index: Option<usize> = None;
 
-    for tick in &collected_ticks[start..end] {
-        if let Some(last_sample) = last_sample_index {
-            let raw_interval = (tick.sample_index - last_sample) as f32;
-            raw_period_stats.update(raw_interval);
-        }
-        last_sample_index = Some(tick.sample_index);
-
+    let analyzed = &collected_ticks[start..end];
+    for interval in analyzed
+        .windows(2)
+        .filter_map(|pair| rotation_interval(&pair[0], &pair[1]))
+    {
+        raw_period_stats.update(interval);
+    }
+    for tick in analyzed {
         if let Some(period) = tick.period {
-            dpll_period_stats.update(period);
+            dpll_period_stats.update(period as f64);
         }
         if let Some(freq) = tick.frequency {
-            rotation_stats.update(freq);
+            rotation_stats.update(freq as f64);
         }
         if let Some(lq) = tick.lock_quality {
-            lock_quality_stats.update(lq);
+            lock_quality_stats.update(lq as f64);
         }
         if let Some(bearing) = tick.bearing {
             bearing_stats.update(bearing);
@@ -658,4 +671,29 @@ fn print_json(results: &[FileAnalysis]) -> anyhow::Result<()> {
     let json = serde_json::to_string_pretty(results)?;
     println!("{}", json);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tick(time: f64) -> CollectedTick {
+        CollectedTick {
+            time,
+            lock_quality: None,
+            period: Some(30.0),
+            frequency: None,
+            bearing: None,
+            phase_error_variance: None,
+        }
+    }
+
+    #[test]
+    fn test_interval_is_not_taken_across_missed_ticks() {
+        // Hours in, where a 32-bit float would round to whole samples.
+        let start = 1e9;
+        let interval = rotation_interval(&tick(start), &tick(start + 29.95)).unwrap();
+        assert!((interval - 29.95).abs() < 1e-6, "got {interval}");
+        assert_eq!(rotation_interval(&tick(start), &tick(start + 60.0)), None);
+    }
 }
