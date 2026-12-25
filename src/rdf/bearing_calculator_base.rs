@@ -141,6 +141,12 @@ impl BearingCalculatorBase {
         (looks * (1.0 - rho) / (1.0 + rho)).max(1.0)
     }
 
+    /// Whether a signal-to-noise ratio over this many looks is more than noise
+    /// alone would plausibly give.
+    pub fn signal_present(&self, snr_db: f32, looks: f32) -> bool {
+        10.0f32.powf(snr_db / 10.0) * looks >= self.confidence.min_signal_evidence
+    }
+
     /// Get the confidence weights for combining metrics
     pub fn confidence(&self) -> &ConfidenceConfig {
         &self.confidence

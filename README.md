@@ -136,7 +136,12 @@ gates cover, and how to add a metric without fooling yourself.
 - `signal_strength`: Carrier-presence metric in `[0, 1]`: the fraction of in-band amplitude
   that projects onto the tick-locked reference, behind an absolute in-band power gate. Both
   methods report the same quantity. (Zero-crossing used to report crossing density, which
-  only discriminated through the old leaky bandpass.)
+  only discriminated through the old leaky bandpass.) It also reads 0 for a quiet receiver, so
+  use `signal_present` to tell whether there is a signal.
+- `signal_present`: Whether the block holds a tone rather than noise: `snr_db` as a power ratio,
+  times the number of independent looks in the block, is at least 10. Volume does not matter.
+  On 1024-frame blocks about 2 percent of hiss passes, and 80 percent of blocks with a tone
+  2 dB below the in-band noise. Bearings are reported either way.
 - `resultant_length`: Mean resultant length of the Doppler phase, `[0, 1]` — 1 when the
   looks all point the same way, 0 when they are scattered. KR6DD averages the per-zero-crossing
   phase vectors directly; here it is derived from the estimated SNR instead, as

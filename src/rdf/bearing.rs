@@ -6,11 +6,12 @@ pub use crate::constants::MIN_POWER_THRESHOLD;
 /// The work buffer is AGC'd toward an RMS of 0.3 before the bandpass, so a
 /// channel whose in-band content is real carries power well above this;
 /// broadband hiss loses about 96 percent of its power to the filter and
-/// lands under it. This absolute gate is what separates hiss from tone for
+/// lands under it. This absolute gate is what separates hiss from tone in
 /// the strength figure -- the projection fraction alone cannot at small
 /// buffers, where a few independent noise phasors project a large fraction
-/// of a small power. Shared by both bearing methods, which report the same
-/// quantity under the same name.
+/// of a small power. It also zeroes the figure for a quiet receiver, so
+/// whether a signal is present is decided by evidence instead; see
+/// `ConfidenceConfig::min_signal_evidence`.
 pub(super) const MIN_SIGNAL_STRENGTH_POWER: f32 = 0.01;
 use crate::error::{RdfError, Result};
 
@@ -73,7 +74,7 @@ pub fn phase_to_bearing(phase_radians: f32) -> f32 {
 /// `NaN` -- which is not valid JSON, so it breaks the consumer rather than the
 /// producer. A zero or negative half point scores every bearing zero, so a
 /// perfect fix reads as worthless and the GUI needle goes black. A NaN
-/// `min_signal_strength` makes the reported signal verdict always false, since
+/// `min_signal_evidence` makes the reported signal verdict always false, since
 /// no comparison with NaN is ever true, so the output would claim there was
 /// never a signal.
 pub(super) fn validate_confidence_config(config: &ConfidenceConfig) -> Result<()> {
@@ -91,13 +92,12 @@ pub(super) fn validate_confidence_config(config: &ConfidenceConfig) -> Result<()
             config.drift_deg
         )));
     }
-    if let Some(min) = config.min_signal_strength
-        && (!min.is_finite() || !(0.0..=1.0).contains(&min))
-    {
+    if !config.min_signal_evidence.is_finite() || config.min_signal_evidence < 0.0 {
         return Err(RdfError::Config(format!(
-            "bearing.confidence.min_signal_strength is {min}, must be a finite number within \
-             [0, 1]; it is the signal strength at or above which a bearing is reported as \
-             having a signal behind it"
+            "bearing.confidence.min_signal_evidence is {}, must be a finite number no less than \
+             0; it is the signal-to-noise ratio times independent looks at or above which a \
+             bearing is reported as having a signal behind it",
+            config.min_signal_evidence
         )));
     }
     Ok(())
@@ -297,13 +297,11 @@ pub struct BearingMeasurement {
     pub raw_bearing: f32,
     /// Confidence in `bearing_degrees` (0-1 range, higher is better)
     pub confidence: f32,
-    /// Whether the signal strength reached the threshold for this method.
+    /// Whether the newest block of audio holds enough evidence of a tone; see
+    /// `ConfidenceConfig::min_signal_evidence`.
     ///
     /// A reported verdict, not a filter: the measurement is produced either
-    /// way and a consumer is free to disagree with it. It exists because the
-    /// quantity that decides it is not the same quantity in both methods and
-    /// sits on a different scale in each, so a consumer applying one rule to
-    /// `signal_strength` across both would be wrong in one of them.
+    /// way and a consumer is free to disagree with it.
     pub signal_present: bool,
     /// Detailed confidence metrics breakdown
     pub metrics: ConfidenceMetrics,

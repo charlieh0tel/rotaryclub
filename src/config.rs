@@ -727,10 +727,14 @@ pub struct ConfidenceConfig {
     /// default suits the three recordings, at least two of them made ten feet
     /// from the transmitter; one far away should wander less.
     pub drift_deg: f32,
-    /// Signal strength at or above which the bearing is reported as having a
-    /// signal behind it.
+    /// How much evidence of a tone a block of audio must hold for its bearing
+    /// to be reported as having a signal behind it: the signal-to-noise power
+    /// ratio times the independent looks in the block.
     ///
-    /// `None` resolves to `MIN_SIGNAL_STRENGTH`.
+    /// Volume does not enter it, so one figure serves any receiver. At the
+    /// default, about 2 percent of 1024-frame blocks of hiss pass, and 80
+    /// percent of blocks with a tone 2 dB below the in-band noise. Shorter
+    /// blocks pass more hiss: 9 percent at 256 frames.
     ///
     /// This decides a reported verdict, not whether anything is emitted. The
     /// bearing, its uncertainty and every metric are reported either way, so
@@ -739,38 +743,7 @@ pub struct ConfidenceConfig {
     /// recordings show, the bearings a gate would remove still point at
     /// truth -- a resultant of 0.45 about 6 degrees off -- and an operator
     /// watching scatter narrow cannot integrate what was never sent.
-    pub min_signal_strength: Option<f32>,
-}
-
-/// Signal strength separating hiss from signal.
-///
-/// Both methods report the same quantity: the fraction of in-band amplitude
-/// that projects onto the tick-locked reference, behind an absolute in-band
-/// power gate. On squelch-open hiss that reads 0.000 -- the bandpass strips
-/// about 96 percent of broadband power, so hiss fails the power gate --
-/// against 0.192 at the 5th percentile of the worst channel the recordings
-/// show, so a low floor separates them. It is low on purpose for a second
-/// reason: the figure also falls when the reference is merely wrong -- a
-/// rotation rate mismatch drops it well below a half while the channel is
-/// perfectly alive -- and calling that "no signal" would hide the mismatch
-/// rather than report it.
-///
-/// Zero-crossing used to report crossing density instead, with its own much
-/// higher floor. Density discriminated only through the leaky 127-tap
-/// bandpass; behind the realized 1023-tap filter, hiss narrows into the
-/// passband and matches the tone's crossing density (measured 0.94 to 0.97
-/// against 0.94 to 1.00, no floor between them), so the method now reports
-/// the projection fraction like correlation does.
-pub const MIN_SIGNAL_STRENGTH: f32 = 0.05;
-
-impl ConfidenceConfig {
-    /// The signal strength separating hiss from signal.
-    ///
-    /// Both methods report the same quantity, so one default floor serves;
-    /// setting the field explicitly overrides it.
-    pub fn resolved_min_signal_strength(&self) -> f32 {
-        self.min_signal_strength.unwrap_or(MIN_SIGNAL_STRENGTH)
-    }
+    pub min_signal_evidence: f32,
 }
 
 impl Default for ConfidenceConfig {
@@ -778,7 +751,7 @@ impl Default for ConfidenceConfig {
         Self {
             half_confidence_deg: 6.0,
             drift_deg: 12.0,
-            min_signal_strength: None,
+            min_signal_evidence: 10.0,
         }
     }
 }

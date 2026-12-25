@@ -92,7 +92,7 @@ impl ZeroCrossingBearingCalculator {
         // Convert to bearing (0-360 degrees)
         let raw_bearing = phase_to_bearing(avg_phase);
 
-        let mut metrics =
+        let (mut metrics, signal_present) =
             self.calculate_metrics(&self.crossings, samples_per_rotation, north_tick, avg_phase);
 
         // Apply smoothing
@@ -105,8 +105,7 @@ impl ZeroCrossingBearingCalculator {
             bearing_degrees: smoothed_bearing,
             raw_bearing,
             confidence: metrics.score(self.base.confidence()),
-            signal_present: metrics.signal_strength
-                >= self.base.confidence().resolved_min_signal_strength(),
+            signal_present,
             metrics,
         })
     }
@@ -117,9 +116,9 @@ impl ZeroCrossingBearingCalculator {
         samples_per_rotation: f32,
         north_tick: &NorthTick,
         avg_phase: f32,
-    ) -> ConfidenceMetrics {
+    ) -> (ConfidenceMetrics, bool) {
         if crossings.is_empty() {
-            return ConfidenceMetrics::default();
+            return (ConfidenceMetrics::default(), false);
         }
 
         // Signal strength was crossing density against the density the
@@ -174,18 +173,19 @@ impl ZeroCrossingBearingCalculator {
             0.0
         };
 
-        ConfidenceMetrics {
+        let looks = self
+            .base
+            .effective_looks(tone_power_for_looks, 2.0 * PI / samples_per_rotation);
+
+        let metrics = ConfidenceMetrics {
             tone_peak: self.base.work_buffer.iter().copied().fold(0.0f32, f32::max),
             resultant_length: resultant_length_from_snr(snr_db),
             snr_db,
             signal_strength,
-            bearing_uncertainty_deg: bearing_uncertainty_deg(
-                snr_db,
-                self.base
-                    .effective_looks(tone_power_for_looks, 2.0 * PI / samples_per_rotation),
-                north_tick,
-            ),
-        }
+            bearing_uncertainty_deg: bearing_uncertainty_deg(snr_db, looks, north_tick),
+        };
+        let signal_present = omega > 0.0 && self.base.signal_present(snr_db, looks);
+        (metrics, signal_present)
     }
 }
 

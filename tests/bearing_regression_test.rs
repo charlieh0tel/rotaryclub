@@ -1370,7 +1370,7 @@ fn test_confidence_config_guardrails() {
     let sample_rate = 48_000.0f32;
 
     type BadConfig = (&'static str, fn(&mut ConfidenceConfig), &'static str);
-    let cases: [BadConfig; 6] = [
+    let cases: [BadConfig; 5] = [
         (
             "half point at NaN",
             |c| c.half_confidence_deg = f32::NAN,
@@ -1387,19 +1387,14 @@ fn test_confidence_config_guardrails() {
             "half_confidence_deg",
         ),
         (
-            "minimum signal strength at NaN",
-            |c| c.min_signal_strength = Some(f32::NAN),
-            "min_signal_strength",
+            "minimum evidence at NaN",
+            |c| c.min_signal_evidence = f32::NAN,
+            "min_signal_evidence",
         ),
         (
-            "minimum signal strength above full scale",
-            |c| c.min_signal_strength = Some(1.5),
-            "min_signal_strength",
-        ),
-        (
-            "negative minimum signal strength",
-            |c| c.min_signal_strength = Some(-0.1),
-            "min_signal_strength",
+            "negative minimum evidence",
+            |c| c.min_signal_evidence = -0.1,
+            "min_signal_evidence",
         ),
     ];
 
@@ -1537,18 +1532,60 @@ fn test_zero_crossing_signal_strength_separates_hiss() {
     }
 }
 
+/// The verdict must not depend on how loud the receiver is, nor on how the
+/// hiss is spread over the band.
 #[test]
-fn test_resolved_min_signal_strength_default_and_override() {
-    use rotaryclub::config::MIN_SIGNAL_STRENGTH;
+fn test_signal_present_ignores_volume() {
+    let config = RdfConfig::default();
+    let rate = config.audio.sample_rate;
+    let block = config.audio.buffer_size;
+    let clean = generate_test_signal(6.0, rate, config.doppler.expected_freq, 77.0);
+    let peak = clean
+        .iter()
+        .step_by(2)
+        .fold(0.0f32, |max, sample| max.max(sample.abs()));
 
-    // Both methods report the same projection-fraction quantity, so one
-    // default floor serves them; an explicit setting overrides it.
-    let defaults = ConfidenceConfig::default();
-    assert_eq!(defaults.resolved_min_signal_strength(), MIN_SIGNAL_STRENGTH);
-
-    let overridden = ConfidenceConfig {
-        min_signal_strength: Some(0.33),
-        ..ConfidenceConfig::default()
+    let present = |method, tone: f32, hiss: f32, lowpass: f32| {
+        let mut config = config.clone();
+        config.doppler.method = method;
+        let mut filtered = 0.0f32;
+        let signal: Vec<f32> = clean
+            .chunks(2)
+            .enumerate()
+            .flat_map(|(i, frame)| {
+                filtered = lowpass * filtered
+                    + (1.0 - lowpass * lowpass).sqrt() * deterministic_noise_at(i, 11);
+                [frame[0] / peak * tone + hiss * filtered, frame[1]]
+            })
+            .collect();
+        let mut blocks = std::collections::BTreeMap::new();
+        for result in RdfProcessor::new(&config, false, true)
+            .expect("processor")
+            .process_signal(&signal)
+        {
+            let sample = result.north_tick.sample_index;
+            if let Some(bearing) = result.bearing.filter(|_| sample > rate as usize) {
+                blocks.insert(sample / block, bearing.signal_present);
+            }
+        }
+        assert!(blocks.len() > 200, "got {} blocks", blocks.len());
+        blocks.values().filter(|present| **present).count() as f32 / blocks.len() as f32
     };
-    assert_eq!(overridden.resolved_min_signal_strength(), 0.33);
+
+    for method in [BearingMethod::Correlation, BearingMethod::ZeroCrossing] {
+        for (tone, hiss) in [(0.02, 0.0), (0.02, 0.02), (0.1, 0.3)] {
+            let fraction = present(method, tone, hiss, 0.0);
+            assert!(
+                fraction > 0.97,
+                "{method:?}: tone {tone} in hiss {hiss} present in {fraction} of blocks"
+            );
+        }
+        for (hiss, lowpass) in [(0.02, 0.0), (0.5, 0.0), (0.3, 0.8)] {
+            let fraction = present(method, 0.0, hiss, lowpass);
+            assert!(
+                fraction < 0.08,
+                "{method:?}: hiss {hiss}, lowpass {lowpass}, present in {fraction} of blocks"
+            );
+        }
+    }
 }

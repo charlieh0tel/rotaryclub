@@ -14,7 +14,8 @@ method.
 | `bearing_uncertainty_deg` | How far this smoothed bearing is likely to be from the average of many like it | Anything every estimate shares. A reflection, a mis-set north offset, a systematic timing error. A bearing that moves faster than the drift it allows for. It is precision, not accuracy |
 | `confidence` | The same question on a 0–1 scale against a configured half point | The same things, plus: it is a monotone function of the uncertainty and carries no independent information |
 | `snr_db` | How much of the buffer's power correlated with the rotation | Whether the correlated part points anywhere sensible |
-| `signal_strength` | Whether there is a carrier at all | Whether the bearing derived from it agrees with itself |
+| `signal_strength` | How much of the in-band audio is the tone; 0 on a quiet receiver | Whether the bearing derived from it agrees with itself |
+| `signal_present` | Whether the block holds a tone rather than noise, at any volume | How good its bearing is |
 | `resultant_length` † | Whether the looks agreed with each other | How strong they were. Derived from `snr_db`, so under a reflection it reads high where a directly measured one would read low |
 | `tone_peak` † | Absolute level of the filtered Doppler signal | Everything else. It is a level |
 | `lock_quality` | Whether the north DPLL is tracking its input | The Doppler side entirely, and whether the input is the right signal — a loop locked onto a coherent interferer reads high |
