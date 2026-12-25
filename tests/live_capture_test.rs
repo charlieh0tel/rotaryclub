@@ -359,7 +359,7 @@ fn test_live_capture_matches_the_same_audio_from_a_file() {
 /// Audio is lost here on purpose: with nobody reading the output the program
 /// stops taking audio, and capture drops what its queue cannot hold.
 #[test]
-fn test_lost_audio_does_not_set_the_clock_back() {
+fn test_lost_audio_does_not_shift_what_follows() {
     // About six seconds. Filling the output pipe and the queue takes a third
     // of it.
     const STALLED_BLOCKS: usize = 300;
@@ -428,9 +428,23 @@ fn test_lost_audio_does_not_set_the_clock_back() {
     let dir = device.unplug();
     let status = child.wait().unwrap();
     let csv = reader.join().unwrap();
+    let dumped = captured.then(|| read_wav(&dump));
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(captured, "capture stalled:\n{log}");
     assert!(status.success(), "{status}:\n{log}");
+
+    let lost: usize = log
+        .lines()
+        .filter_map(|line| line.split_once("Audio capture lost ")?.1.split(' ').next())
+        .map(|frames| frames.parse::<usize>().unwrap())
+        .sum();
+    let silent = dumped
+        .unwrap()
+        .chunks(2)
+        .filter(|frame| *frame == [0.0, 0.0])
+        .count();
+    assert!(lost > 0, "{log}");
+    assert_eq!(silent, lost, "silent frames in the dump:\n{log}");
 
     // Audio plays faster than it would be captured, so a block's last tick
     // can be timed later than the next block's first.

@@ -397,6 +397,7 @@ fn run_processing_loop(
         next_frame = buffer_time.first_frame + (audio_data.len() / 2) as u64;
 
         if let Some(writer) = dump_writer.as_mut() {
+            writer.write_silence(dropped_frames)?;
             writer.write_samples(&audio_data)?;
         }
 
