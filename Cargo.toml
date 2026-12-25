@@ -137,6 +137,8 @@ Features:
 section = "hamradio"
 priority = "optional"
 depends = "$auto, libasound2"
+# Lets the audio thread run at real-time priority.
+recommends = "rtkit"
 assets = [
     ["target/release/rotaryclub", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/rotaryclub/", "644"],
