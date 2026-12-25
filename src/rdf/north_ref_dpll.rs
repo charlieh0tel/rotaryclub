@@ -1,16 +1,13 @@
-use crate::config::{NorthPulseEstimator, NorthTickConfig};
+use crate::config::NorthTickConfig;
 use crate::constants::FREQUENCY_EPSILON;
 use crate::error::{RdfError, Result};
 use crate::rdf::NorthTick;
-use crate::signal_processing::{FirHighpass, NorthPulseAgc, PeakDetector, db_to_amplitude};
+use crate::signal_processing::{NorthPulseAgc, db_to_amplitude};
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 
-use super::north_ref_common::{
-    QuietChannelWatch, derive_delay_compensation, derive_peak_timing, detection_threshold,
-    estimate_fraction, estimator_half_width, highpass_taps, preprocess_north_buffer, pulse_sample,
-    retain_tail, split_effective_time, validate_north_tick_config,
-};
+use super::north_ref_common::{split_effective_time, validate_north_tick_config};
+use super::pulse_finder::{PeakSearch, PulseFinder};
 
 const MIN_TICK_SPACING_FRACTION: f32 = 0.75;
 /// Ceiling on the loop's timing correction, in samples.
@@ -222,16 +219,7 @@ pub struct DpllNorthTracker {
     /// Slow gain on top of `gain`, driving the detected pulse peak towards
     /// what the configuration says to expect. None when disabled.
     agc: Option<NorthPulseAgc>,
-    highpass: FirHighpass,
-    peak_detector: PeakDetector,
-    pulse_reference_offset: f32,
-    estimator: NorthPulseEstimator,
-    estimator_half_width: usize,
-    filter_tail_len: usize,
-    /// How far back of the current position a detection can still surface,
-    /// because the detector defers a crossing until its search window and
-    /// trailing context have both been seen.
-    detector_deferral_samples: usize,
+    pulses: PulseFinder,
     last_tick_sample: Option<u64>,
 
     // PLL state
@@ -246,7 +234,6 @@ pub struct DpllNorthTracker {
     min_omega: f32,
     max_omega: f32,
 
-    sample_counter: u64,
     sample_rate: f32,
 
     // Rolling statistics for lock quality
@@ -273,13 +260,6 @@ pub struct DpllNorthTracker {
     seed_armed: bool,
     gate_reject_history: u16,
 
-    // Pre-allocated buffer for filtering
-    filter_buffer: Vec<f32>,
-    // Filtered samples preceding filter_buffer, for estimator windows that
-    // straddle a buffer boundary.
-    filter_tail: Vec<f32>,
-    quiet_watch: QuietChannelWatch,
-    threshold: f32,
     /// Where a pulse was last accepted, for coasting and lock state.
     last_measured_sample: Option<u64>,
     /// Where a detection was last rejected, so coasting can stand aside while
@@ -515,7 +495,6 @@ impl DpllNorthTracker {
                 config.min_interval_ms, frequency_max_hz, period_at_max_ms
             )));
         }
-        let min_samples = (config.min_interval_ms / 1000.0 * sample_rate) as usize;
         let gain = db_to_amplitude(config.gain_db);
 
         // Initial frequency estimate from config
@@ -535,13 +514,6 @@ impl DpllNorthTracker {
         let min_omega = 2.0 * PI * config.dpll.frequency_min_hz / sample_rate;
         let max_omega = 2.0 * PI * config.dpll.frequency_max_hz / sample_rate;
 
-        let highpass = FirHighpass::new(
-            config.highpass_cutoff,
-            sample_rate,
-            highpass_taps(config, sample_rate),
-            config.highpass_transition_hz,
-        )?;
-
         // With the AGC running, the level reaching the filter is driven to
         // the expected amplitude rather than being whatever the receiver
         // delivers times a static gain, so that is what the peak search
@@ -551,28 +523,18 @@ impl DpllNorthTracker {
         } else {
             (config.expected_pulse_amplitude * gain).max(f32::EPSILON)
         };
-        let nominal_period_samples = sample_rate / config.dpll.initial_frequency_hz.max(1.0);
-        let estimator_half_width =
-            estimator_half_width(config.estimator, sample_rate, nominal_period_samples);
-        let threshold = detection_threshold(
-            config.resolved_threshold_fraction(),
-            effective_pulse_amplitude,
-            &highpass,
-        );
-        let peak_timing = derive_peak_timing(
-            &highpass,
-            threshold,
-            effective_pulse_amplitude,
-            config.estimator,
-            estimator_half_width,
+        let pulses = PulseFinder::new(
+            config,
             sample_rate,
-        );
+            effective_pulse_amplitude,
+            PeakSearch::PulseRise,
+        )?;
 
         Ok(Self {
             gain,
             agc: config.agc.enabled.then(|| {
                 NorthPulseAgc::new(
-                    config.expected_pulse_amplitude * highpass.peak_response(),
+                    config.expected_pulse_amplitude * pulses.peak_response(),
                     config.agc.time_constant_secs,
                     config.dpll.initial_frequency_hz.max(1.0),
                     sample_rate,
@@ -580,30 +542,7 @@ impl DpllNorthTracker {
                     config.agc.max_gain,
                 )
             }),
-            highpass,
-            peak_detector: {
-                let mut detector = PeakDetector::with_peak_search_window(
-                    threshold,
-                    min_samples,
-                    peak_timing.peak_search_window_samples,
-                );
-                // The estimator reads samples on both sides of the peak, and
-                // the peak can land at the end of the search window, so the
-                // detector must hold a crossing until that context exists.
-                detector.set_trailing_context(estimator_half_width);
-                detector
-            },
-            pulse_reference_offset: peak_timing.pulse_reference_offset,
-            estimator: config.estimator,
-            estimator_half_width,
-            // A peak whose search window straddled a buffer boundary is
-            // reported at a negative index in the next buffer. That index
-            // reaches back by the search window plus the trailing context the
-            // detector now waits for, and the estimator then reads a further
-            // half-width before it.
-            filter_tail_len: 2 * estimator_half_width + peak_timing.peak_search_window_samples,
-            detector_deferral_samples: estimator_half_width
-                + peak_timing.peak_search_window_samples,
+            pulses,
             last_tick_sample: None,
             phase: 0.0,
             frequency: omega,
@@ -611,7 +550,6 @@ impl DpllNorthTracker {
             ki,
             min_omega,
             max_omega,
-            sample_counter: 0,
             sample_rate,
             phase_error_stats: RollingWindowStats::new(LOCK_STATS_WINDOW_TICKS),
             emitted_interval_variance: None,
@@ -623,13 +561,6 @@ impl DpllNorthTracker {
             seed_armed: false,
             gate_reject_history: 0,
             freq_stats: RollingWindowStats::new(LOCK_STATS_WINDOW_TICKS),
-            filter_buffer: Vec::new(),
-            filter_tail: Vec::new(),
-            quiet_watch: QuietChannelWatch::new(
-                sample_rate,
-                config.dpll.initial_frequency_hz.max(1.0),
-            ),
-            threshold,
             last_measured_sample: None,
             last_rejection_sample: None,
             last_tick_fraction: 0.0,
@@ -650,17 +581,12 @@ impl DpllNorthTracker {
         let advance =
             (self.frequency as f64 * samples as f64).rem_euclid(2.0 * std::f64::consts::PI);
         self.phase = Self::wrap_phase(self.phase + advance as f32);
-        self.sample_counter += samples as u64;
-        // The delay line holds pre-gap audio that no longer adjoins what
-        // follows it.
-        self.highpass.reset();
+        self.pulses.advance_samples(samples);
         // A capture gap is time with no pulses, so it spends coasting budget
         // like any other dropout. Nothing was disputed across it, so a
         // rejection from before the gap must not hold coasting off after it.
         self.consecutive_rejections = 0;
         self.last_rejection_sample = None;
-        self.peak_detector.reset_continuity();
-        self.filter_tail.clear();
         // The next tick begins a fresh interval; the min-spacing guard must
         // not compare it against a pre-gap tick.
         self.last_tick_sample = None;
@@ -671,33 +597,21 @@ impl DpllNorthTracker {
     /// pending at end-of-stream. Uses the current locked frequency without
     /// running the PI update — nothing follows this tick.
     pub fn finish(&mut self) -> Vec<NorthTick> {
-        let Some((rel, _amp)) = self.peak_detector.flush() else {
+        let Some(pulse) = self.pulses.finish() else {
             return Vec::new();
         };
-        let delay = derive_delay_compensation(&self.highpass, self.pulse_reference_offset);
-        let compensated_sample = pulse_sample(self.sample_counter, rel, delay.delay_samples);
         if let Some(last) = self.last_tick_sample {
             let min_spacing = (2.0 * PI / self.frequency) * MIN_TICK_SPACING_FRACTION;
-            if (compensated_sample.saturating_sub(last) as f32) < min_spacing {
+            if (pulse.sample.saturating_sub(last) as f32) < min_spacing {
                 return Vec::new();
             }
         }
         // The estimator's sub-sample refinement applies here exactly as on
         // the normal path; only the phase timing correction is omitted,
         // because no PI update follows this tick.
-        let estimator_fraction = estimate_fraction(
-            &self.filter_tail,
-            &self.filter_buffer,
-            rel,
-            self.estimator,
-            self.estimator_half_width,
-            self.sample_rate,
-        );
-        let (reported_sample, fractional_sample_offset) = split_effective_time(
-            compensated_sample,
-            delay.fractional_sample_offset + estimator_fraction,
-        );
-        self.last_tick_sample = Some(compensated_sample);
+        let (reported_sample, fractional_sample_offset) =
+            split_effective_time(pulse.sample, pulse.offset);
+        self.last_tick_sample = Some(pulse.sample);
         vec![NorthTick {
             sample_index: reported_sample,
             period: Some(2.0 * PI / self.frequency),
@@ -939,7 +853,7 @@ impl DpllNorthTracker {
         // room for a predicted tick to land inside the dead time of a
         // detection that has not surfaced yet.
         let reserved = (period * MIN_TICK_SPACING_FRACTION).round() as u64
-            + self.detector_deferral_samples as u64;
+            + self.pulses.deferral_samples() as u64;
 
         while let Some(last) = self.last_tick_sample {
             // Advance a fractional epoch. Rounding the period on every
@@ -980,9 +894,7 @@ impl DpllNorthTracker {
 
     pub fn process_buffer(&mut self, buffer: &[f32]) -> Vec<NorthTick> {
         let gain = self.gain * self.agc.as_ref().map_or(1.0, |agc| agc.gain());
-        preprocess_north_buffer(&mut self.filter_buffer, buffer, gain, &mut self.highpass);
-
-        let peaks = self.peak_detector.find_all_peaks(&self.filter_buffer);
+        let pulses = self.pulses.process_buffer(buffer, gain);
 
         // Adapt only on detections. A peak tracker given a silent channel
         // raises gain until the noise floor crosses the threshold and then
@@ -995,50 +907,33 @@ impl DpllNorthTracker {
         // channel noise most detections are of that kind.
         let locked = self.locked();
         if let Some(agc) = self.agc.as_mut()
-            && (peaks.is_empty() || !locked)
+            && (pulses.is_empty() || !locked)
         {
-            agc.observe_unlocked(&self.filter_buffer);
+            agc.observe_unlocked(self.pulses.filtered());
         }
-        let strongest = peaks.iter().fold(0.0f32, |acc, (_, amp)| acc.max(*amp));
-        self.quiet_watch
-            .note_detections(peaks.len(), strongest, self.threshold);
-        self.quiet_watch
-            .advance(&self.filter_buffer, self.threshold);
 
         // A channel that has gone silent is the one piece of evidence that a
         // frozen gain has stopped working, so it is the one thing that lets
         // the gain move again. Detections arriving cannot.
         if let Some(agc) = self.agc.as_mut()
-            && self.quiet_watch.is_quiet()
+            && self.pulses.is_quiet()
         {
             agc.unfreeze();
         }
 
-        let delay = derive_delay_compensation(&self.highpass, self.pulse_reference_offset);
-
-        let mut ticks = Vec::with_capacity(peaks.len());
+        let mut ticks = Vec::with_capacity(pulses.len());
 
         // Peak indices are strictly increasing but a peak whose search
         // window completed in this buffer may sit at a small negative index
         // (in the previous buffer); the phase advance is then a rewind.
         let mut last_sample_idx: isize = 0;
-        for &(peak_idx, amplitude) in &peaks {
-            // Advance PLL phase from last_sample_idx to peak_idx
-            let samples_to_advance = peak_idx - last_sample_idx;
+        for pulse in &pulses {
+            // Advance PLL phase from last_sample_idx to the peak
+            let samples_to_advance = pulse.index - last_sample_idx;
             self.phase += self.frequency * samples_to_advance as f32;
             self.phase = Self::wrap_phase(self.phase);
 
-            let estimator_fraction = estimate_fraction(
-                &self.filter_tail,
-                &self.filter_buffer,
-                peak_idx,
-                self.estimator,
-                self.estimator_half_width,
-                self.sample_rate,
-            );
-
-            let compensated_sample =
-                pulse_sample(self.sample_counter, peak_idx, delay.delay_samples);
+            let compensated_sample = pulse.sample;
             let period_estimate = 2.0 * PI / self.frequency;
 
             // Fill in rotations that produced no usable detection before
@@ -1050,7 +945,7 @@ impl DpllNorthTracker {
                 let min_spacing = period_estimate * MIN_TICK_SPACING_FRACTION;
                 let delta = compensated_sample.saturating_sub(last) as f32;
                 if delta < min_spacing {
-                    last_sample_idx = peak_idx;
+                    last_sample_idx = pulse.index;
                     continue;
                 }
             }
@@ -1073,7 +968,7 @@ impl DpllNorthTracker {
             // the estimator's sub-sample offset is added here rather than
             // accumulated into the oscillator, which continues on the sample
             // grid.
-            let phase_at_pulse = Self::wrap_phase(self.phase + self.frequency * estimator_fraction);
+            let phase_at_pulse = Self::wrap_phase(self.phase + self.frequency * pulse.fraction);
             let phase_error = Self::wrap_phase_error(-phase_at_pulse);
 
             // Reject a detection that disagrees with the tracked rotation by
@@ -1102,7 +997,7 @@ impl DpllNorthTracker {
                         self.seed_armed = true;
                     }
                     if self.consecutive_rejections < MAX_CONSECUTIVE_REJECTIONS {
-                        last_sample_idx = peak_idx;
+                        last_sample_idx = pulse.index;
                         continue;
                     }
                     // Everything is being rejected, so the rotation estimate
@@ -1131,7 +1026,7 @@ impl DpllNorthTracker {
             if let Some(agc) = self.agc.as_mut()
                 && locked
             {
-                agc.observe(amplitude);
+                agc.observe(pulse.amplitude);
             }
 
             // Track phase error for variance calculation
@@ -1168,10 +1063,8 @@ impl DpllNorthTracker {
             // reported index on the corrected time so the fraction stays
             // within half a sample and no sub-sample information is lost to
             // the split.
-            let (reported_sample, fractional_sample_offset) = split_effective_time(
-                compensated_sample,
-                delay.fractional_sample_offset + estimator_fraction + phase_timing_correction,
-            );
+            let (reported_sample, fractional_sample_offset) =
+                split_effective_time(compensated_sample, pulse.offset + phase_timing_correction);
 
             // Update frequency and phase with PI controller
             self.frequency += self.ki * phase_error;
@@ -1239,7 +1132,7 @@ impl DpllNorthTracker {
                 frequency: self.frequency,
             });
 
-            last_sample_idx = peak_idx;
+            last_sample_idx = pulse.index;
         }
 
         // Advance phase for remaining samples after the last peak
@@ -1249,19 +1142,12 @@ impl DpllNorthTracker {
             self.phase = Self::wrap_phase(self.phase);
         }
 
-        retain_tail(
-            &mut self.filter_tail,
-            &self.filter_buffer,
-            self.filter_tail_len,
-        );
-
-        self.sample_counter += buffer.len() as u64;
-
         // Cover the tail of the buffer, where a dropout that started mid-way
         // through leaves rotations with no detection to trigger the fill.
         let buffer_end = self
-            .sample_counter
-            .saturating_sub(delay.delay_samples.max(1) as u64);
+            .pulses
+            .position()
+            .saturating_sub(self.pulses.delay_samples().max(1) as u64);
         self.coast_to(buffer_end, &mut ticks);
 
         ticks
@@ -1277,7 +1163,7 @@ impl DpllNorthTracker {
 
     /// Samples since a north pulse was last detected.
     pub fn samples_since_detection(&self) -> usize {
-        self.quiet_watch.samples_since_detection()
+        self.pulses.samples_since_detection()
     }
 
     pub fn phase_error_variance(&self) -> Option<f32> {
@@ -1315,7 +1201,7 @@ impl DpllNorthTracker {
     }
 
     pub fn filtered_buffer(&self) -> &[f32] {
-        &self.filter_buffer
+        self.pulses.filtered()
     }
 }
 
