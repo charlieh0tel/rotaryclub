@@ -11,31 +11,16 @@ use eframe::egui;
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 
 use rotaryclub::audio::{AudioSource, DeviceSource, WavFileSource, list_input_devices};
-use rotaryclub::config::{
-    BearingMethod, ChannelRole, NorthPulseEstimator, NorthTrackingMode, RdfConfig,
-    RotationFrequency,
-};
+use rotaryclub::cli::ProcessingArgs;
+use rotaryclub::config::RdfConfig;
 use rotaryclub::processing::RdfProcessor;
 
 #[derive(Parser, Debug)]
 #[command(name = "rotaryclub_gui")]
 #[command(about = "Pseudo Doppler RDF - GUI", long_about = None)]
 struct Args {
-    #[arg(short = 'm', long, value_enum, default_value = "correlation")]
-    method: BearingMethod,
-
-    #[arg(short = 'n', long, value_enum, default_value = "dpll")]
-    north_mode: NorthTrackingMode,
-
-    /// North pulse sub-sample estimator
-    #[arg(long, value_enum, default_value = "energy-centroid")]
-    north_estimator: NorthPulseEstimator,
-
-    #[arg(long)]
-    rotation: Option<RotationFrequency>,
-
-    #[arg(short = 's', long)]
-    swap_channels: bool,
+    #[command(flatten)]
+    processing: ProcessingArgs,
 
     /// North reference offset in degrees (added to all bearings)
     #[arg(short = 'o', long, default_value = "0.0",
@@ -43,24 +28,11 @@ struct Args {
           allow_negative_numbers = true)]
     north_offset: f32,
 
-    #[arg(short = 'v', long, action = clap::ArgAction::Count)]
-    verbose: u8,
-
     #[arg(short = 'i', long)]
     input: Option<PathBuf>,
 
     #[arg(long)]
-    remove_dc: bool,
-
-    #[arg(long)]
     dump_audio: Option<PathBuf>,
-
-    /// Turn the north pulses over, if they arrive upside down
-    #[arg(long)]
-    invert_north: bool,
-
-    #[arg(long, default_value = "0")]
-    north_tick_gain: f32,
 
     #[arg(long)]
     device: Option<String>,
@@ -178,7 +150,7 @@ fn start_processing(
     // same fix the CLI carries: the worker used to build the processor
     // after the capture stream was already running, so a config error lit
     // the microphone and then died into the debug log.
-    rotaryclub::RdfProcessor::new(&config, args.remove_dc, true).map(drop)?;
+    rotaryclub::RdfProcessor::new(&config, args.processing.remove_dc, true).map(drop)?;
 
     let is_file_input = args.input.is_some();
     let default_speed = if is_file_input { 1.0_f32 } else { 0.0_f32 };
@@ -193,7 +165,7 @@ fn start_processing(
         let file_config = FilePlaybackConfig {
             input_path: path.clone(),
             config: config.clone(),
-            remove_dc: args.remove_dc,
+            remove_dc: args.processing.remove_dc,
         };
 
         let handle = spawn_file_processing(
@@ -221,7 +193,7 @@ fn start_processing(
         // device goes silent without erroring.
         device_source.set_shutdown_flag(Arc::clone(&stop_requested));
         let source: Box<dyn AudioSource> = Box::new(device_source);
-        let remove_dc = args.remove_dc;
+        let remove_dc = args.processing.remove_dc;
         let dump_audio = args.dump_audio.clone();
         let speed_clone = Arc::clone(&playback_speed);
         let playing_clone = Arc::clone(&is_playing);
@@ -1362,12 +1334,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let log_level = match args.verbose {
-        0 => log::LevelFilter::Warn,
-        1 => log::LevelFilter::Info,
-        2 => log::LevelFilter::Debug,
-        _ => log::LevelFilter::Trace,
-    };
+    let log_level = args.processing.log_level();
 
     let (tx, rx) = crossbeam_channel::unbounded::<GuiUpdate>();
 
@@ -1378,24 +1345,9 @@ fn main() -> anyhow::Result<()> {
     log::set_boxed_logger(Box::new(logger)).ok();
     log::set_max_level(log_level);
 
-    let mut config = RdfConfig::default();
-    config.doppler.method = args.method;
-    config.north_tick.mode = args.north_mode;
-    config.north_tick.estimator = args.north_estimator;
+    let mut config = args.processing.config();
     // The slider runs from 0 to 360.
     config.bearing.north_offset_degrees = args.north_offset.rem_euclid(360.0);
-
-    if let Some(rotation) = args.rotation {
-        config.apply_rotation(rotation);
-    }
-
-    config.north_tick.gain_db = args.north_tick_gain;
-    config.audio.invert_north = args.invert_north;
-
-    if args.swap_channels {
-        config.audio.doppler_channel = ChannelRole::Right;
-        config.audio.north_tick_channel = ChannelRole::Left;
-    }
 
     let result = start_processing(&args, config, tx.clone())?;
 
