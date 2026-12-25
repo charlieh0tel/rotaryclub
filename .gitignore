@@ -3,3 +3,4 @@ target
 *.log
 *.png
 **/__pycache__/
+/work/
