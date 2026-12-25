@@ -440,11 +440,11 @@ impl Default for DpllConfig {
 ///
 /// Enabling it leaves the tick count on all three captures exactly unchanged,
 /// which is the evidence that it does not disturb a signal that already
-/// works. What has the least evidence behind it is the crest-factor bootstrap
-/// described in `NorthPulseAgc` -- the part that decides whether an
-/// undetected buffer holds pulses or noise. If something odd shows up on a
-/// channel carrying heavy interference, suspect that first, and
-/// `enabled: false` restores the fixed-gain behaviour.
+/// works. What has the least evidence behind it is the start described in
+/// `NorthPulseAgc` -- the part that decides whether audio the loop has not
+/// locked to holds pulses or noise. If something odd shows up on a channel
+/// carrying heavy interference, suspect that first, and `enabled: false`
+/// restores the fixed-gain behavior.
 #[derive(Debug, Clone, Copy)]
 pub struct NorthAgcConfig {
     /// Whether to adapt the north channel gain at all. With this off,

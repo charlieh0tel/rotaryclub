@@ -45,9 +45,16 @@ fn build(num_samples: usize, period: f64, amplitude: f32) -> (Vec<f32>, Vec<f64>
 }
 
 fn detection_rate(config: &RdfConfig, amplitude: f32) -> f64 {
+    noisy_detection_rate(config, amplitude, 0.0)
+}
+
+fn noisy_detection_rate(config: &RdfConfig, amplitude: f32, noise: f32) -> f64 {
     let sample_rate = config.audio.sample_rate as f32;
     let period = sample_rate as f64 / config.doppler.expected_freq as f64;
-    let (signal, epochs) = build((sample_rate * 3.0) as usize, period, amplitude);
+    let (mut signal, epochs) = build((sample_rate * 3.0) as usize, period, amplitude);
+    for (i, sample) in signal.iter_mut().enumerate() {
+        *sample += noise * noise_at(i, 0xFEED);
+    }
 
     let mut tracker =
         NorthReferenceTracker::new(&config.north_tick, sample_rate).expect("tracker config");
@@ -107,6 +114,38 @@ fn test_agc_rescues_a_weak_receiver() {
         with > 0.95,
         "the AGC should recover it: {with:.3} against {without:.3} without"
     );
+}
+
+/// The gain must find a pulse that stands clear of the noise at any level,
+/// including one that a few times in a hundred clears the threshold unaided.
+#[test]
+fn test_agc_starts_on_a_noisy_quiet_pulse() {
+    let config = RdfConfig::default();
+    for amplitude in [0.05f32, 0.1, 0.2, 0.25, 0.3] {
+        let rate = noisy_detection_rate(&config, amplitude, amplitude / 5.0);
+        assert!(rate > 0.95, "a pulse of {amplitude} detected {rate:.3}");
+    }
+}
+
+/// Clicks in a quiet channel are not a pulse train.
+#[test]
+fn test_agc_holds_gain_on_clicks() {
+    let config = RdfConfig::default();
+    let sample_rate = config.audio.sample_rate as f32;
+    let mut signal = vec![0.0f32; (sample_rate * 3.0) as usize];
+    for (i, sample) in signal.iter_mut().enumerate() {
+        *sample = noise_at(i, 0xFEED) * 0.01;
+        if i % 700 == 0 {
+            *sample += 0.1;
+        }
+    }
+    let mut tracker =
+        NorthReferenceTracker::new(&config.north_tick, sample_rate).expect("tracker config");
+    let ticks: usize = signal
+        .chunks(512)
+        .map(|chunk| tracker.process_buffer(chunk).len())
+        .sum();
+    assert_eq!(ticks, 0);
 }
 
 #[test]

@@ -593,6 +593,7 @@ impl DpllNorthTracker {
                     config.expected_pulse_amplitude * highpass.peak_response(),
                     config.agc.time_constant_secs,
                     config.dpll.initial_frequency_hz.max(1.0),
+                    sample_rate,
                     config.agc.min_gain,
                     config.agc.max_gain,
                 )
@@ -1000,15 +1001,17 @@ impl DpllNorthTracker {
         // Adapt only on detections. A peak tracker given a silent channel
         // raises gain until the noise floor crosses the threshold and then
         // detects its own noise.
-        // Before anything has been detected there is nothing better to go on.
-        // Once there is, the gain learns only from detections the timing gate
+        // Until the loop locks there is nothing better to go on than the look of
+        // the audio, whether or not a few pulses clear the threshold. Once it
+        // has, the gain learns only from detections the timing gate
         // accepted, further down: a detection the tracker does not believe is
         // not evidence about the pulse level, and above about a quarter RMS of
         // channel noise most detections are of that kind.
+        let locked = self.locked();
         if let Some(agc) = self.agc.as_mut()
-            && peaks.is_empty()
+            && (peaks.is_empty() || !locked)
         {
-            agc.observe_undetected(&self.filter_buffer);
+            agc.observe_unlocked(&self.filter_buffer);
         }
         let strongest = peaks.iter().fold(0.0f32, |acc, (_, amp)| acc.max(*amp));
         self.quiet_watch
