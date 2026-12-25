@@ -31,6 +31,16 @@ pub struct BearingCalculatorBase {
     pub work_buffer: Vec<f32>,
 }
 
+/// Sample rate at which `DopplerConfig::bandpass_taps` is counted.
+const BANDPASS_TAPS_RATE: f32 = 48_000.0;
+
+/// Tap count for the configured bandpass length at this sample rate, odd as
+/// linear phase needs.
+fn bandpass_taps(config: &DopplerConfig, sample_rate: f32) -> usize {
+    let taps = config.bandpass_taps as f32 * sample_rate / BANDPASS_TAPS_RATE;
+    taps.round() as usize | 1
+}
+
 impl BearingCalculatorBase {
     /// Create a new bearing calculator base with shared components
     pub fn new(
@@ -51,7 +61,7 @@ impl BearingCalculatorBase {
             doppler_config.bandpass_low,
             doppler_config.bandpass_high,
             sample_rate,
-            doppler_config.bandpass_taps,
+            bandpass_taps(doppler_config, sample_rate),
             doppler_config.bandpass_transition_hz,
         )?;
         let filter_group_delay = bandpass.group_delay_samples();

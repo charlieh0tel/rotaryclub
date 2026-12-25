@@ -5,15 +5,37 @@
 /// their own coefficient design via Parks-McClellan.
 pub struct FirFilterCore {
     taps: Vec<f64>,
+    /// The taps from last to first, the order the delay line runs in.
+    reversed_taps: Vec<f64>,
+    /// Two copies of the last `taps.len()` samples, end to end, so that one
+    /// unbroken slice always holds them from oldest to newest.
     delay_line: Vec<f64>,
     pos: usize,
+}
+
+/// Sums are kept in this many parts, which lets the compiler use vector
+/// instructions: it may not reorder a single floating-point sum.
+const LANES: usize = 8;
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let (a_chunks, a_rest) = a.as_chunks::<LANES>();
+    let (b_chunks, b_rest) = b.as_chunks::<LANES>();
+    let mut sums = [0.0f64; LANES];
+    for (a, b) in a_chunks.iter().zip(b_chunks) {
+        for lane in 0..LANES {
+            sums[lane] += a[lane] * b[lane];
+        }
+    }
+    let rest: f64 = a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum();
+    sums.iter().sum::<f64>() + rest
 }
 
 impl FirFilterCore {
     /// Create a new FIR filter core with the given tap coefficients
     pub fn new(taps: Vec<f64>) -> Self {
         Self {
-            delay_line: vec![0.0; taps.len()],
+            delay_line: vec![0.0; taps.len() * 2],
+            reversed_taps: taps.iter().rev().copied().collect(),
             taps,
             pos: 0,
         }
@@ -33,25 +55,14 @@ impl FirFilterCore {
 
     /// Process a single sample through the filter
     pub fn process(&mut self, sample: f32) -> f32 {
-        self.delay_line[self.pos] = sample as f64;
-
-        let mut output = 0.0f64;
         let n = self.taps.len();
-
-        // Iterate the ring buffer in two contiguous reverse ranges to avoid
-        // modulo arithmetic in the inner convolution loop.
-        let mut tap_i = 0usize;
-        for delay_idx in (0..=self.pos).rev() {
-            output += self.taps[tap_i] * self.delay_line[delay_idx];
-            tap_i += 1;
-        }
-        for delay_idx in ((self.pos + 1)..n).rev() {
-            output += self.taps[tap_i] * self.delay_line[delay_idx];
-            tap_i += 1;
-        }
-        debug_assert_eq!(tap_i, n);
-
+        self.delay_line[self.pos] = sample as f64;
+        self.delay_line[self.pos + n] = sample as f64;
         self.pos += 1;
+        let output = dot(
+            &self.reversed_taps,
+            &self.delay_line[self.pos..self.pos + n],
+        );
         if self.pos == n {
             self.pos = 0;
         }
@@ -78,5 +89,34 @@ impl FirFilterCore {
     /// Get access to the tap coefficients
     pub fn taps(&self) -> &[f64] {
         &self.taps
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_output_is_the_convolution_with_the_taps() {
+        // Lopsided taps, so that running them backwards would show.
+        let taps: Vec<f64> = (0..21).map(|i| 1.0 / (i as f64 + 1.0)).collect();
+        let input: Vec<f32> = (0..100).map(|i| ((i * 37) % 11) as f32 - 5.0).collect();
+        let mut filter = FirFilterCore::new(taps.clone());
+
+        for pass in 0..2 {
+            for (n, &sample) in input.iter().enumerate() {
+                let expected: f64 = taps
+                    .iter()
+                    .zip(input[..=n].iter().rev())
+                    .map(|(tap, &x)| tap * x as f64)
+                    .sum();
+                let output = filter.process(sample);
+                assert!(
+                    (output as f64 - expected).abs() < 1e-5,
+                    "pass {pass}, sample {n}: {output}, expected {expected}"
+                );
+            }
+            filter.reset();
+        }
     }
 }
