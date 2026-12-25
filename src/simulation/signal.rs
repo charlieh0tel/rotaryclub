@@ -423,6 +423,15 @@ fn apply_envelope(audio: &mut [f32], sample_rate: u32, impairment: SignalImpairm
     }
 }
 
+/// Angle of the rotation at one sample, in radians within a single turn.
+///
+/// Reduced to one turn before narrowing to f32, which cannot hold the angle
+/// of a long signal: after 10 minutes its steps are half a radian.
+fn rotation_angle(index: usize, sample_rate: f64, rotation_hz: f64) -> f32 {
+    let turns = index as f64 * rotation_hz / sample_rate;
+    (turns.fract() * std::f64::consts::TAU) as f32
+}
+
 /// Generate synthetic RDF test signal with fixed bearing
 /// Returns interleaved stereo samples [L, R, L, R, ...]
 /// Left = Doppler tone, Right = North tick
@@ -547,7 +556,8 @@ where
     for (i, &north_tick) in north.iter().enumerate() {
         let t = i as f32 / sample_rate as f32;
         let bearing_radians = bearing_fn(t).to_radians();
-        let doppler_phase = rotation_hz * t * 2.0 * PI - bearing_radians;
+        let rotation = rotation_angle(i, sample_rate as f64, rotation_hz as f64);
+        let doppler_phase = rotation - bearing_radians;
         let mut tone = doppler_phase.sin()
             + impairment.second_harmonic * (2.0 * doppler_phase).sin()
             + impairment.third_harmonic * (3.0 * doppler_phase).sin();
@@ -560,7 +570,7 @@ where
             let reflected_bearing =
                 bearing_radians + impairment.multipath_bearing_offset_deg.to_radians();
             let drift = 2.0 * PI * impairment.multipath_drift_hz * t;
-            let reflected_phase = rotation_hz * t * 2.0 * PI - reflected_bearing + drift;
+            let reflected_phase = rotation - reflected_bearing + drift;
             tone += impairment.multipath_ratio
                 * (reflected_phase.sin()
                     + impairment.second_harmonic * (2.0 * reflected_phase).sin()
@@ -581,12 +591,10 @@ pub fn generate_doppler_signal_for_bearing(
     bearing_degrees: f32,
 ) -> Vec<f32> {
     let bearing_radians = bearing_degrees.to_radians();
-    let omega = 2.0 * PI * rotation_hz;
-
     (0..num_samples)
         .map(|i| {
-            let t = i as f32 / sample_rate;
-            (omega * t - bearing_radians).sin()
+            let rotation = rotation_angle(i, sample_rate as f64, rotation_hz as f64);
+            (rotation - bearing_radians).sin()
         })
         .collect()
 }
@@ -594,6 +602,18 @@ pub fn generate_doppler_signal_for_bearing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_rotation_angle_stays_exact_in_long_signals() {
+        // 1600 Hz turns once in 30 samples at 48 kHz, so the angle repeats.
+        let hours = 10 * 3600 * 48_000;
+        for i in 0..30 {
+            let early = rotation_angle(i, 48_000.0, 1600.0);
+            let late = rotation_angle(hours + i, 48_000.0, 1600.0);
+            let error = (late - early + PI).rem_euclid(2.0 * PI) - PI;
+            assert!(error.abs() < 1e-4, "sample {i}: {error} rad");
+        }
+    }
 
     #[test]
     fn test_generate_signal_length() {
