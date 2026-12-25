@@ -642,7 +642,10 @@ impl DpllNorthTracker {
             freq_stats: RollingWindowStats::new(LOCK_STATS_WINDOW_TICKS),
             filter_buffer: Vec::new(),
             filter_tail: Vec::new(),
-            quiet_watch: QuietChannelWatch::new(sample_rate),
+            quiet_watch: QuietChannelWatch::new(
+                sample_rate,
+                config.dpll.initial_frequency_hz.max(1.0),
+            ),
             threshold,
             last_measured_sample: None,
             last_rejection_sample: None,
@@ -1016,7 +1019,8 @@ impl DpllNorthTracker {
         let strongest = peaks.iter().fold(0.0f32, |acc, (_, amp)| acc.max(*amp));
         self.quiet_watch
             .note_detections(peaks.len(), strongest, self.threshold);
-        self.quiet_watch.advance(buffer.len(), self.threshold);
+        self.quiet_watch
+            .advance(&self.filter_buffer, self.threshold);
 
         // A channel that has gone silent is the one piece of evidence that a
         // frozen gain has stopped working, so it is the one thing that lets

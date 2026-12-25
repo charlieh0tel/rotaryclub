@@ -129,7 +129,10 @@ impl SimpleNorthTracker {
             sample_rate,
             filter_buffer: Vec::new(),
             filter_tail: Vec::new(),
-            quiet_watch: QuietChannelWatch::new(sample_rate),
+            quiet_watch: QuietChannelWatch::new(
+                sample_rate,
+                config.dpll.initial_frequency_hz.max(1.0),
+            ),
             threshold,
         })
     }
@@ -237,7 +240,8 @@ impl SimpleNorthTracker {
         let strongest = peaks.iter().fold(0.0f32, |acc, (_, amp)| acc.max(*amp));
         self.quiet_watch
             .note_detections(peaks.len(), strongest, self.threshold);
-        self.quiet_watch.advance(buffer.len(), self.threshold);
+        self.quiet_watch
+            .advance(&self.filter_buffer, self.threshold);
 
         let delay = derive_delay_compensation(&self.highpass, self.pulse_reference_offset);
 

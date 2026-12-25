@@ -165,16 +165,63 @@ pub(super) struct QuietChannelWatch {
     samples_since_detection: usize,
     warn_after_samples: usize,
     warned: bool,
+    warned_inverted: bool,
+    direction: PulseDirection,
+}
+
+/// Tells pulses that point down, which are never detected, from an empty
+/// channel.
+struct PulseDirection {
+    rotation_samples: usize,
+    /// Filtered audio not yet judged.
+    audio: Vec<f32>,
+    inverted: bool,
+}
+
+impl PulseDirection {
+    const ROTATIONS_JUDGED: usize = 32;
+    /// How far the largest downward swing of a typical rotation must exceed
+    /// the largest upward one. In the recordings it is 0.15 times as large,
+    /// or 6 to 7 times with the pulses turned over; in noise it is as large.
+    const INVERTED_RATIO: f32 = 2.5;
+
+    fn new(rotation_samples: usize) -> Self {
+        Self {
+            rotation_samples: rotation_samples.max(1),
+            audio: Vec::new(),
+            inverted: false,
+        }
+    }
+
+    fn note_audio(&mut self, filtered: &[f32]) {
+        self.audio.extend_from_slice(filtered);
+        if self.audio.len() < self.rotation_samples * Self::ROTATIONS_JUDGED {
+            return;
+        }
+        let typical_swing = |sign: f32| {
+            let mut swings: Vec<f32> = self
+                .audio
+                .chunks(self.rotation_samples)
+                .map(|rotation| rotation.iter().fold(0.0, |max, x| f32::max(max, sign * x)))
+                .collect();
+            swings.sort_by(f32::total_cmp);
+            swings[swings.len() / 2]
+        };
+        self.inverted = typical_swing(-1.0) > Self::INVERTED_RATIO * typical_swing(1.0);
+        self.audio.clear();
+    }
 }
 
 impl QuietChannelWatch {
     /// Roughly a second of rotations before complaining, so a dropout the
     /// tracker is coasting through does not trip it.
-    pub(super) fn new(sample_rate: f32) -> Self {
+    pub(super) fn new(sample_rate: f32, rotation_hz: f32) -> Self {
         Self {
             samples_since_detection: 0,
             warn_after_samples: (sample_rate.max(1.0)) as usize,
             warned: false,
+            warned_inverted: false,
+            direction: PulseDirection::new((sample_rate / rotation_hz).ceil() as usize),
         }
     }
 
@@ -201,6 +248,7 @@ impl QuietChannelWatch {
         }
         self.samples_since_detection = 0;
         self.warned = false;
+        self.warned_inverted = false;
 
         // Detected, but only just: the margin measured on real captures is a
         // factor of two or more, so anything under that is worth flagging
@@ -215,9 +263,21 @@ impl QuietChannelWatch {
         }
     }
 
-    pub(super) fn advance(&mut self, samples: usize, threshold: f32) {
-        self.samples_since_detection = self.samples_since_detection.saturating_add(samples);
-        if !self.warned && self.samples_since_detection >= self.warn_after_samples {
+    pub(super) fn advance(&mut self, filtered: &[f32], threshold: f32) {
+        self.samples_since_detection = self.samples_since_detection.saturating_add(filtered.len());
+        self.direction.note_audio(filtered);
+        if self.samples_since_detection < self.warn_after_samples {
+            return;
+        }
+        // Said even after the warning below, as the pulses may start later.
+        if self.direction.inverted && !self.warned_inverted {
+            self.warned = true;
+            self.warned_inverted = true;
+            log::warn!(
+                "the north pulses are upside down, so none are detected; use --invert-north"
+            );
+        }
+        if !self.warned {
             self.warned = true;
             log::warn!(
                 "no north reference pulses detected for {:.1} s; the north channel may be too \
@@ -448,6 +508,28 @@ pub(super) fn preprocess_north_buffer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_upside_down_pulses_are_noticed_after_silence() {
+        const ROTATION: usize = 30;
+        let mut watch = QuietChannelWatch::new(48_000.0, 1_600.0);
+        watch.advance(&vec![0.0; 96_000], 0.25);
+        assert!(watch.warned && !watch.warned_inverted);
+
+        let pulses = |height: f32| -> Vec<f32> {
+            (0..ROTATION * PulseDirection::ROTATIONS_JUDGED)
+                .map(|i| match i % ROTATION {
+                    10 => height,
+                    11 => -0.2 * height,
+                    _ => 0.0,
+                })
+                .collect()
+        };
+        watch.advance(&pulses(0.5), 0.25);
+        assert!(!watch.warned_inverted);
+        watch.advance(&pulses(-0.5), 0.25);
+        assert!(watch.warned_inverted);
+    }
     use crate::config::{
         NorthTrackingMode, RdfConfig, THRESHOLD_FRACTION_GAIN_CONTROLLED,
         THRESHOLD_FRACTION_UNAIDED,

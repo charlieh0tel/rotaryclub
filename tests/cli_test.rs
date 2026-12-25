@@ -113,6 +113,27 @@ fn test_swap_channels_reads_a_swapped_recording() {
 }
 
 #[test]
+fn test_upside_down_north_pulses() {
+    let mut signal = test_signal(48_000);
+    for [_, north] in signal.as_chunks_mut::<2>().0 {
+        *north = -*north;
+    }
+    assert_bearing("inverted", &signal, 48_000, &["--invert-north"], BEARING);
+
+    let path = std::env::temp_dir().join(format!("rotaryclub_down_{}.wav", std::process::id()));
+    rotaryclub::save_wav(path.to_str().unwrap(), &signal, 48_000).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rotaryclub"))
+        .arg("-i")
+        .arg(&path)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(log.contains("--invert-north"), "{log}");
+    assert!(!log.contains("too quiet"), "{log}");
+}
+
+#[test]
 fn test_recording_is_processed_at_its_own_sample_rate() {
     assert_bearing("44100", &test_signal(44_100), 44_100, &[], BEARING);
 }
