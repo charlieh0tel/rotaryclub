@@ -2,6 +2,7 @@ use rotaryclub::config::{BearingMethod, NorthTrackingMode, RdfConfig};
 use rotaryclub::processing::RdfProcessor;
 use rotaryclub::signal_processing::FirBandpass;
 use rotaryclub::simulation::noise_at as deterministic_noise_at;
+use rotaryclub_metrics::stats::percentile;
 use std::f32::consts::PI;
 use std::time::Instant;
 
@@ -97,16 +98,6 @@ fn percentile_f32(values: &[f32], p: f32) -> f32 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f32::total_cmp);
     let idx = ((sorted.len() as f32 - 1.0) * p.clamp(0.0, 1.0)).round() as usize;
-    sorted[idx]
-}
-
-fn percentile_f64(values: &[f64], p: f64) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let idx = ((sorted.len() as f64 - 1.0) * p.clamp(0.0, 1.0)).round() as usize;
     sorted[idx]
 }
 
@@ -442,7 +433,7 @@ fn run_case(
         detection_rate,
         false_positive_rate,
         mean_us_per_sample: mean_f64(&times_us_per_sample),
-        p95_us_per_sample: percentile_f64(&times_us_per_sample, 0.95),
+        p95_us_per_sample: percentile(&times_us_per_sample, 0.95).unwrap_or(0.0),
         mean_abs_bearing_error_deg: if bearing_errors.is_empty() {
             360.0
         } else {

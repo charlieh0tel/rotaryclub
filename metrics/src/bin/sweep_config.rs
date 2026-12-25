@@ -24,12 +24,12 @@
 //!                --axis doppler_noise=0.2,0.8,6.5
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Parser, ValueEnum};
-use rotaryclub::config::{
-    BearingMethod, NorthPulseEstimator, NorthTrackingMode, RdfConfig, RotationFrequency,
-};
+use clap::Parser;
+use rotaryclub::config::{RdfConfig, RotationFrequency};
 use rotaryclub::processing::RdfProcessor;
 use rotaryclub::simulation::{SignalImpairment, generate_impaired_signal};
+use rotaryclub_metrics::settings;
+use rotaryclub_metrics::stats::{mean, percentile, tail};
 
 #[derive(Parser)]
 #[command(
@@ -108,77 +108,6 @@ const STIMULUS_AXES: &[(&str, &str)] = &[
         "reflected path amplitude, relative to the direct one",
     ),
 ];
-
-const CONFIG_AXES: &[&str] = &[
-    "audio.buffer_size",
-    "bearing.confidence.drift_deg",
-    "bearing.confidence.min_signal_evidence",
-    "bearing.smoothing_window",
-    "doppler.method",
-    "doppler.bandpass_taps",
-    "north_tick.mode",
-    "north_tick.estimator",
-    "north_tick.agc.enabled",
-    "north_tick.gain_db",
-    "north_tick.highpass_cutoff",
-    "north_tick.fir_highpass_length_us",
-    "north_tick.threshold_fraction",
-    "north_tick.min_interval_ms",
-    "north_tick.max_coast_ms",
-    "north_tick.gate_sigma",
-    "north_tick.dpll.natural_frequency_hz",
-    "north_tick.dpll.damping_ratio",
-];
-
-fn parse_enum<T: ValueEnum>(value: &str, key: &str) -> Result<T> {
-    T::from_str(value, true).map_err(|_| anyhow!("{key}: {value} is not one of its values"))
-}
-
-fn apply_config(config: &mut RdfConfig, key: &str, value: &str) -> Result<bool> {
-    let number = || -> Result<f32> {
-        value
-            .parse::<f32>()
-            .with_context(|| format!("{key} takes a number, got {value}"))
-    };
-    let count = || -> Result<usize> {
-        value
-            .parse::<usize>()
-            .with_context(|| format!("{key} takes a whole number, got {value}"))
-    };
-
-    match key {
-        "audio.buffer_size" => config.audio.buffer_size = count()?,
-        "bearing.confidence.drift_deg" => config.bearing.confidence.drift_deg = number()?,
-        "bearing.confidence.min_signal_evidence" => {
-            config.bearing.confidence.min_signal_evidence = number()?
-        }
-        "bearing.smoothing_window" => config.bearing.smoothing_window = count()?,
-        "doppler.method" => config.doppler.method = parse_enum::<BearingMethod>(value, key)?,
-        "doppler.bandpass_taps" => config.doppler.bandpass_taps = count()?,
-        "north_tick.mode" => config.north_tick.mode = parse_enum::<NorthTrackingMode>(value, key)?,
-        "north_tick.estimator" => {
-            config.north_tick.estimator = parse_enum::<NorthPulseEstimator>(value, key)?
-        }
-        "north_tick.agc.enabled" => {
-            config.north_tick.agc.enabled = value
-                .parse::<bool>()
-                .with_context(|| format!("{key} takes true or false, got {value}"))?
-        }
-        "north_tick.gain_db" => config.north_tick.gain_db = number()?,
-        "north_tick.highpass_cutoff" => config.north_tick.highpass_cutoff = number()?,
-        "north_tick.fir_highpass_length_us" => config.north_tick.fir_highpass_length_us = number()?,
-        "north_tick.threshold_fraction" => config.north_tick.threshold_fraction = Some(number()?),
-        "north_tick.min_interval_ms" => config.north_tick.min_interval_ms = number()?,
-        "north_tick.max_coast_ms" => config.north_tick.max_coast_ms = number()?,
-        "north_tick.gate_sigma" => config.north_tick.gate_sigma = number()?,
-        "north_tick.dpll.natural_frequency_hz" => {
-            config.north_tick.dpll.natural_frequency_hz = number()?
-        }
-        "north_tick.dpll.damping_ratio" => config.north_tick.dpll.damping_ratio = number()?,
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
 
 /// The stimulus for one cell. Two cells sharing this share a signal, which is
 /// what keeps a comparison across configuration axes honest.
@@ -327,30 +256,6 @@ impl Summary {
     }
 }
 
-fn percentile(values: &mut [f64], p: f64) -> f64 {
-    if values.is_empty() {
-        return f64::NAN;
-    }
-    values.sort_by(f64::total_cmp);
-    values[((values.len() - 1) as f64 * p).round() as usize]
-}
-
-fn tail<T: Copy>(values: &[T], fraction: f64) -> Vec<T> {
-    if values.is_empty() {
-        return Vec::new();
-    }
-    let start = ((values.len() as f64) * (1.0 - fraction)) as usize;
-    values[start.min(values.len() - 1)..].to_vec()
-}
-
-fn mean(values: &[f64]) -> f64 {
-    if values.is_empty() {
-        f64::NAN
-    } else {
-        values.iter().sum::<f64>() / values.len() as f64
-    }
-}
-
 fn measure(config: &RdfConfig, signal: &[f32], truth: f32, period: f64) -> Result<Cell> {
     let mut processor = RdfProcessor::new(config, false, true)
         .map_err(|e| anyhow!("configuration rejected: {e}"))?;
@@ -388,9 +293,9 @@ fn measure(config: &RdfConfig, signal: &[f32], truth: f32, period: f64) -> Resul
         }
     }
 
-    let mut bearing_tail = tail(&bearing_errors, 0.2);
+    let bearing_tail = tail(&bearing_errors, 0.2);
     let signed_tail = tail(&signed_errors, 0.2);
-    let bias = mean(&signed_tail);
+    let bias = mean(signed_tail);
     let scatter = if signed_tail.is_empty() {
         f64::NAN
     } else {
@@ -403,13 +308,13 @@ fn measure(config: &RdfConfig, signal: &[f32], truth: f32, period: f64) -> Resul
     };
     Ok(Cell {
         labels: Vec::new(),
-        tick_error: mean(&tail(&tick_errors, 0.2)),
+        tick_error: mean(tail(&tick_errors, 0.2)),
         tick_dropped: tick_outliers as f64 / results.len().max(1) as f64,
-        bearing_error: mean(&bearing_tail.clone()),
+        bearing_error: mean(bearing_tail),
         bearing_bias: bias,
         bearing_scatter: scatter,
-        bearing_p95: percentile(&mut bearing_tail, 0.95),
-        stated_sigma: mean(&tail(&stated, 0.2)),
+        bearing_p95: percentile(bearing_tail, 0.95).unwrap_or(f64::NAN),
+        stated_sigma: mean(tail(&stated, 0.2)),
         bearings: bearing_errors.len(),
     })
 }
@@ -423,7 +328,7 @@ fn main() -> Result<()> {
             println!("  {name:<36} {what}");
         }
         println!("\nconfiguration axes:");
-        for key in CONFIG_AXES {
+        for key in settings::KEYS {
             println!("  {key}");
         }
         return Ok(());
@@ -478,7 +383,7 @@ fn main() -> Result<()> {
         let mut config = RdfConfig::default();
         let mut stimulus = Stimulus::default_for(&config);
         for ((key, _), value) in axes.iter().zip(combination) {
-            let _ = apply_config(&mut config, key, value)?;
+            let _ = settings::set(&mut config, key, value)?;
             let _ = stimulus.apply(key, value)?;
         }
         // Common random numbers: the offset depends on the replicate and not
@@ -525,7 +430,7 @@ fn main() -> Result<()> {
         config.apply_rotation(RotationFrequency::from_hz(stimulus.rotation_hz));
 
         for ((key, _), value) in axes.iter().zip(combination) {
-            let applied = apply_config(&mut config, key, value)? || stimulus.apply(key, value)?;
+            let applied = settings::set(&mut config, key, value)? || stimulus.apply(key, value)?;
             if !applied {
                 bail!("{key} is not an axis this sweeps; --list-axes lists them");
             }

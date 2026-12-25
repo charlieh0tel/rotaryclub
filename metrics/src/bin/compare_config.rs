@@ -20,12 +20,12 @@
 //! swamp what is being compared.
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Parser, ValueEnum};
-use rotaryclub::config::{
-    BearingMethod, NorthPulseEstimator, NorthTrackingMode, RdfConfig, RotationFrequency,
-};
+use clap::Parser;
+use rotaryclub::config::{RdfConfig, RotationFrequency};
 use rotaryclub::processing::RdfProcessor;
 use rotaryclub::simulation::noise_at;
+use rotaryclub_metrics::settings;
+use rotaryclub_metrics::stats::{mean, percentile, tail};
 use std::f32::consts::PI;
 
 /// Noise stream for this harness. One implementation, one seed per
@@ -75,98 +75,21 @@ struct Args {
     list_keys: bool,
 }
 
-/// Keys accepted by `--config-a` and `--config-b`.
-///
-/// Spelled out rather than derived: the configuration has no serde
-/// representation, and a hand-written list at least fails loudly on a
-/// misspelling instead of silently comparing a config against itself.
-const KEYS: &[&str] = &[
-    "audio.sample_rate",
-    "audio.buffer_size",
-    "bearing.confidence.drift_deg",
-    "bearing.confidence.min_signal_evidence",
-    "bearing.smoothing_window",
-    "doppler.method",
-    "doppler.north_tick_timing_adjustment_us",
-    "doppler.bandpass_taps",
-    "north_tick.mode",
-    "north_tick.estimator",
-    "north_tick.gain_db",
-    "north_tick.highpass_cutoff",
-    "north_tick.highpass_transition_hz",
-    "north_tick.fir_highpass_length_us",
-    "north_tick.threshold_fraction",
-    "north_tick.expected_pulse_amplitude",
-    "north_tick.min_interval_ms",
-    "north_tick.max_coast_ms",
-    "north_tick.gate_sigma",
-    "north_tick.dpll.initial_frequency_hz",
-    "north_tick.dpll.natural_frequency_hz",
-    "north_tick.dpll.damping_ratio",
-];
-
-fn parse_enum<T: ValueEnum>(value: &str, key: &str) -> Result<T> {
-    T::from_str(value, true).map_err(|_| anyhow!("{key}: {value} is not one of its values"))
-}
+/// Accepted here and not in a sweep, which measures every configuration on a
+/// signal made at one sample rate.
+const SAMPLE_RATE_KEY: &str = "audio.sample_rate";
 
 fn apply(config: &mut RdfConfig, assignment: &str) -> Result<()> {
     let (key, value) = assignment
         .split_once('=')
         .ok_or_else(|| anyhow!("expected key=value, got {assignment}"))?;
 
-    let number = |what: &str| -> Result<f32> {
-        value
-            .parse::<f32>()
-            .with_context(|| format!("{what} takes a number, got {value}"))
-    };
-    let count = |what: &str| -> Result<usize> {
-        value
-            .parse::<usize>()
-            .with_context(|| format!("{what} takes a whole number, got {value}"))
-    };
-
-    match key {
-        "audio.sample_rate" => config.audio.sample_rate = count(key)? as u32,
-        "audio.buffer_size" => config.audio.buffer_size = count(key)?,
-        "bearing.confidence.drift_deg" => config.bearing.confidence.drift_deg = number(key)?,
-        "bearing.confidence.min_signal_evidence" => {
-            config.bearing.confidence.min_signal_evidence = number(key)?
-        }
-        "bearing.smoothing_window" => config.bearing.smoothing_window = count(key)?,
-        "doppler.method" => config.doppler.method = parse_enum::<BearingMethod>(value, key)?,
-        "doppler.north_tick_timing_adjustment_us" => {
-            config.doppler.north_tick_timing_adjustment_us = number(key)?
-        }
-        "doppler.bandpass_taps" => config.doppler.bandpass_taps = count(key)?,
-        "north_tick.mode" => config.north_tick.mode = parse_enum::<NorthTrackingMode>(value, key)?,
-        "north_tick.estimator" => {
-            config.north_tick.estimator = parse_enum::<NorthPulseEstimator>(value, key)?
-        }
-        "north_tick.gain_db" => config.north_tick.gain_db = number(key)?,
-        "north_tick.highpass_cutoff" => config.north_tick.highpass_cutoff = number(key)?,
-        "north_tick.highpass_transition_hz" => {
-            config.north_tick.highpass_transition_hz = number(key)?
-        }
-        "north_tick.fir_highpass_length_us" => {
-            config.north_tick.fir_highpass_length_us = number(key)?
-        }
-        "north_tick.threshold_fraction" => {
-            config.north_tick.threshold_fraction = Some(number(key)?)
-        }
-        "north_tick.expected_pulse_amplitude" => {
-            config.north_tick.expected_pulse_amplitude = number(key)?
-        }
-        "north_tick.min_interval_ms" => config.north_tick.min_interval_ms = number(key)?,
-        "north_tick.max_coast_ms" => config.north_tick.max_coast_ms = number(key)?,
-        "north_tick.gate_sigma" => config.north_tick.gate_sigma = number(key)?,
-        "north_tick.dpll.initial_frequency_hz" => {
-            config.north_tick.dpll.initial_frequency_hz = number(key)?
-        }
-        "north_tick.dpll.natural_frequency_hz" => {
-            config.north_tick.dpll.natural_frequency_hz = number(key)?
-        }
-        "north_tick.dpll.damping_ratio" => config.north_tick.dpll.damping_ratio = number(key)?,
-        _ => bail!("{key} is not a key this compares; --list-keys lists them"),
+    if key == SAMPLE_RATE_KEY {
+        config.audio.sample_rate = value
+            .parse()
+            .with_context(|| format!("{key} takes a whole number, got {value}"))?;
+    } else if !settings::set(config, key, value)? {
+        bail!("{key} is not a key this compares; --list-keys lists them");
     }
     Ok(())
 }
@@ -249,24 +172,6 @@ struct Measurement {
     bearings: usize,
 }
 
-fn percentile(values: &mut [f64], p: f64) -> f64 {
-    if values.is_empty() {
-        return f64::NAN;
-    }
-    values.sort_by(f64::total_cmp);
-    let idx = (((values.len() - 1) as f64) * p).round() as usize;
-    values[idx]
-}
-
-/// The tail of the run, so a loop still acquiring is not reported as error.
-fn tail<T>(values: &[T], fraction: f64) -> &[T] {
-    if values.is_empty() {
-        return values;
-    }
-    let start = ((values.len() as f64) * (1.0 - fraction)) as usize;
-    &values[start.min(values.len() - 1)..]
-}
-
 fn measure(config: &RdfConfig, signal: &[f32], epochs: &[f64], truth: f32) -> Result<Measurement> {
     let mut processor = RdfProcessor::new(config, false, true)
         .map_err(|e| anyhow!("configuration rejected: {e}"))?;
@@ -321,32 +226,24 @@ fn measure(config: &RdfConfig, signal: &[f32], epochs: &[f64], truth: f32) -> Re
         sin_sum += radians.sin();
     }
 
-    let mut tick_tail = tail(&tick_errors, 0.2).to_vec();
-    let mut bearing_tail = tail(&bearing_errors, 0.2).to_vec();
-    let mean = |v: &[f64]| {
-        if v.is_empty() {
-            f64::NAN
-        } else {
-            v.iter().sum::<f64>() / v.len() as f64
-        }
-    };
-
-    let snr_tail = tail(&snrs, 0.2).to_vec();
-    let strength_tail = tail(&strengths, 0.2).to_vec();
-    let stated_tail = tail(&stated, 0.2).to_vec();
-    let confidence_tail = tail(&confidences, 0.2).to_vec();
+    let tick_tail = tail(&tick_errors, 0.2);
+    let bearing_tail = tail(&bearing_errors, 0.2);
+    let snr_tail = tail(&snrs, 0.2);
+    let strength_tail = tail(&strengths, 0.2);
+    let stated_tail = tail(&stated, 0.2);
+    let confidence_tail = tail(&confidences, 0.2);
 
     Ok(Measurement {
-        tick_mean: mean(&tick_tail),
-        tick_p95: percentile(&mut tick_tail, 0.95),
-        bearing_mean: mean(&bearing_tail),
-        bearing_p95: percentile(&mut bearing_tail, 0.95),
+        tick_mean: mean(tick_tail),
+        tick_p95: percentile(tick_tail, 0.95).unwrap_or(f64::NAN),
+        bearing_mean: mean(bearing_tail),
+        bearing_p95: percentile(bearing_tail, 0.95).unwrap_or(f64::NAN),
         bearing_offset: sin_sum.atan2(cos_sum).to_degrees(),
-        snr_db: mean(&snr_tail),
-        signal_strength: mean(&strength_tail),
-        confidence: mean(&confidence_tail),
+        snr_db: mean(snr_tail),
+        signal_strength: mean(strength_tail),
+        confidence: mean(confidence_tail),
         reference_phase_sigma_deg,
-        stated_sigma_deg: mean(&stated_tail),
+        stated_sigma_deg: mean(stated_tail),
         ticks: tick_errors.len(),
         bearings: bearing_errors.len(),
     })
@@ -365,7 +262,7 @@ fn main() -> Result<()> {
 
     if args.list_keys {
         println!("keys accepted by --config-a and --config-b:");
-        for key in KEYS {
+        for key in [SAMPLE_RATE_KEY].iter().chain(settings::KEYS) {
             println!("  {key}");
         }
         return Ok(());
@@ -397,7 +294,7 @@ fn main() -> Result<()> {
     // A to 48 kHz and B to 96 would hand B a tone at twice the frequency,
     // outside its own passband, and report that as a configuration
     // difference. Overriding them together is fine and still meaningful.
-    for key in ["audio.sample_rate", "north_tick.expected_pulse_amplitude"] {
+    for key in [SAMPLE_RATE_KEY, "north_tick.expected_pulse_amplitude"] {
         let value_of = |side: &[String]| {
             side.iter()
                 .filter_map(|a| a.split_once('='))

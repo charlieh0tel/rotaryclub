@@ -3,6 +3,7 @@ use rotaryclub::rdf::{
     BearingCalculator, CorrelationBearingCalculator, NorthTick, ZeroCrossingBearingCalculator,
 };
 use rotaryclub::simulation::noise_at as deterministic_noise_at;
+use rotaryclub_metrics::stats::percentile;
 use std::f32::consts::PI;
 use std::time::Instant;
 
@@ -33,26 +34,6 @@ impl Method {
             Method::ZeroCrossing => "zero_crossing",
         }
     }
-}
-
-fn percentile_us(values_us: &[f64], p: f64) -> f64 {
-    if values_us.is_empty() {
-        return 0.0;
-    }
-    let mut sorted = values_us.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let idx = ((sorted.len() as f64 - 1.0) * p.clamp(0.0, 1.0)).round() as usize;
-    sorted[idx]
-}
-
-fn percentile_deg(values_deg: &[f64], p: f64) -> f64 {
-    if values_deg.is_empty() {
-        return 360.0;
-    }
-    let mut sorted = values_deg.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let idx = ((sorted.len() as f64 - 1.0) * p.clamp(0.0, 1.0)).round() as usize;
-    sorted[idx]
 }
 
 fn angle_error_deg(measured: f32, expected: f32) -> f64 {
@@ -275,13 +256,13 @@ fn main() {
                     } else {
                         e.iter().sum::<f64>() / e.len() as f64
                     });
-                    per_draw_p95_error.push(percentile_deg(&e, 0.95));
+                    per_draw_p95_error.push(percentile(&e, 0.95).unwrap_or(360.0));
                     per_draw_mean_us.push(if t.is_empty() {
                         0.0
                     } else {
                         t.iter().sum::<f64>() / t.len() as f64
                     });
-                    per_draw_p95_us.push(percentile_us(&t, 0.95));
+                    per_draw_p95_us.push(percentile(&t, 0.95).unwrap_or(0.0));
                     times_us.extend(t);
                     errors_deg.extend(e);
                 }
@@ -301,7 +282,7 @@ fn main() {
                 } else {
                     0.0
                 };
-                let p95_us = percentile_us(&times_us, 0.95);
+                let p95_us = percentile(&times_us, 0.95).unwrap_or(0.0);
                 // The worst over every draw, not the mean of per-draw worsts:
                 // a defect striking one draw in eight used to be diluted
                 // eightfold before it met a limit named max.
@@ -318,7 +299,7 @@ fn main() {
                 } else {
                     errors_deg.iter().sum::<f64>() / errors_deg.len() as f64
                 };
-                let p95_abs_bearing_error_deg = percentile_deg(&errors_deg, 0.95);
+                let p95_abs_bearing_error_deg = percentile(&errors_deg, 0.95).unwrap_or(360.0);
                 let max_abs_bearing_error_deg =
                     per_draw_max_error.iter().copied().fold(0.0f64, f64::max);
                 println!(
