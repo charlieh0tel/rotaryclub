@@ -73,7 +73,8 @@ struct Args {
     #[arg(long, default_value = "0")]
     north_tick_gain: f32,
 
-    /// Select input device by substring match
+    /// Select input device: a name from --list-devices, or part of a name or
+    /// description, taking the first match that works
     #[arg(long)]
     device: Option<String>,
 

@@ -4,21 +4,160 @@ use std::time::{Duration, SystemTime};
 
 use crate::config::AudioConfig;
 use crate::error::{RdfError, Result};
+use cpal::Sample;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{Sender, TrySendError};
 
-pub fn list_input_devices() -> Result<Vec<String>> {
-    let host = cpal::default_host();
-    let devices = host
+/// The sample formats capture can take, best first.
+const SAMPLE_FORMATS: [cpal::SampleFormat; 4] = [
+    cpal::SampleFormat::F32,
+    cpal::SampleFormat::I32,
+    cpal::SampleFormat::I24,
+    cpal::SampleFormat::I16,
+];
+
+fn input_devices() -> Result<impl Iterator<Item = cpal::Device>> {
+    cpal::default_host()
         .input_devices()
-        .map_err(|e| RdfError::AudioDevice(format!("Failed to enumerate devices: {}", e)))?;
-    let mut names = Vec::new();
-    for device in devices {
-        if let Ok(desc) = device.description() {
-            names.push(desc.name().to_string());
+        .map_err(|e| RdfError::AudioDevice(format!("Failed to enumerate devices: {}", e)))
+}
+
+/// The system's own name for a device, which unlike its description is
+/// unique: one card is usually offered in several ways under one description.
+fn device_id(description: &cpal::DeviceDescription) -> &str {
+    description.driver().unwrap_or(description.name())
+}
+
+/// List the input devices, one a line, each led by the name that picks it out
+/// from the others.
+pub fn list_input_devices() -> Result<Vec<String>> {
+    Ok(input_devices()?
+        .filter_map(|device| device.description().ok())
+        .map(|description| {
+            let id = device_id(&description);
+            let mut details: Vec<&str> = description.extended().collect();
+            if details.is_empty() {
+                details.push(description.name());
+            }
+            details.retain(|detail| *detail != id);
+            if details.is_empty() {
+                id.to_string()
+            } else {
+                format!("{id}  ({})", details.join("; "))
+            }
+        })
+        .collect())
+}
+
+/// How well a device answers to the name asked for, lower being better, or
+/// None if it does not.
+fn match_rank(wanted: &str, id: &str, name: &str) -> Option<u8> {
+    let (wanted, id, name) = (
+        wanted.to_lowercase(),
+        id.to_lowercase(),
+        name.to_lowercase(),
+    );
+    if id == wanted {
+        Some(0)
+    } else if name == wanted {
+        Some(1)
+    } else if id.contains(&wanted) || name.contains(&wanted) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// The best sample format and rate a device offers: the rate nearest the
+/// configured one, then the most precise format.
+fn pick_format(device: &cpal::Device, config: &AudioConfig) -> Option<(cpal::SampleFormat, u32)> {
+    device
+        .supported_input_configs()
+        .ok()?
+        .filter(|range| range.channels() == config.channels)
+        .filter_map(|range| {
+            let preference = SAMPLE_FORMATS
+                .iter()
+                .position(|format| *format == range.sample_format())?;
+            let rate = config
+                .sample_rate
+                .clamp(range.min_sample_rate(), range.max_sample_rate());
+            Some((rate.abs_diff(config.sample_rate), preference, rate))
+        })
+        .min()
+        .map(|(_, preference, rate)| (SAMPLE_FORMATS[preference], rate))
+}
+
+fn no_usable_format(device: &cpal::Device, config: &AudioConfig) -> String {
+    format!(
+        "no {}-channel input in a format this program takes; it supports: {}",
+        config.channels,
+        describe_configs(device)
+    )
+}
+
+/// The best match for a name that can also be captured from.
+fn find_device(
+    name: &str,
+    config: &AudioConfig,
+) -> Result<(cpal::Device, cpal::SampleFormat, u32)> {
+    let mut matches: Vec<(u8, String, cpal::Device)> = input_devices()?
+        .filter_map(|device| {
+            let description = device.description().ok()?;
+            let id = device_id(&description);
+            let rank = match_rank(name, id, description.name())?;
+            Some((rank, id.to_string(), device))
+        })
+        .collect();
+    matches.sort_by_key(|(rank, _, _)| *rank);
+    // Asked for by its own name, a device is not to be swapped for another.
+    if matches.first().is_some_and(|(rank, _, _)| *rank == 0) {
+        matches.truncate(1);
+    }
+    if matches.is_empty() {
+        return Err(RdfError::AudioDevice(format!(
+            "No input device matching '{name}'"
+        )));
+    }
+    let mut refusals = Vec::new();
+    for (_, id, device) in matches {
+        match pick_format(&device, config) {
+            Some((format, rate)) => return Ok((device, format, rate)),
+            None => refusals.push(format!("{id}: {}", no_usable_format(&device, config))),
         }
     }
-    Ok(names)
+    Err(RdfError::AudioDevice(format!(
+        "No usable input device matching '{name}': {}",
+        refusals.join("; ")
+    )))
+}
+
+fn build_stream<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    mut send_chunk: impl FnMut(Vec<f32>, &cpal::InputCallbackInfo) + Send + 'static,
+    on_error: impl FnMut(cpal::Error) + Send + 'static,
+) -> std::result::Result<cpal::Stream, cpal::Error>
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    device.build_input_stream(
+        config,
+        move |data: &[T], info: &cpal::InputCallbackInfo| {
+            // Non-finite samples are zeroed for the same reason the WAV
+            // source zeroes them: a driver glitch should read as a dropout,
+            // not poison the filters and the output.
+            let samples = data
+                .iter()
+                .map(|&sample| f32::from_sample(sample))
+                .map(|sample| if sample.is_finite() { sample } else { 0.0 })
+                .collect();
+            send_chunk(samples, info);
+        },
+        on_error,
+        None,
+    )
 }
 
 /// A buffer of interleaved samples, tagged with the number of frames
@@ -143,27 +282,20 @@ impl AudioCapture {
         tx: Sender<AudioMessage>,
         device_name: Option<&str>,
     ) -> Result<Self> {
-        let host = cpal::default_host();
-
-        let device = if let Some(name) = device_name {
-            let mut found = None;
-            let devices = host.input_devices().map_err(|e| {
-                RdfError::AudioDevice(format!("Failed to enumerate devices: {}", e))
-            })?;
-            for d in devices {
-                if let Ok(desc) = d.description()
-                    && desc.name().to_lowercase().contains(&name.to_lowercase())
-                {
-                    found = Some(d);
-                    break;
-                }
+        let (device, sample_format, sample_rate) = match device_name {
+            Some(name) => find_device(name, config)?,
+            None => {
+                let device = cpal::default_host()
+                    .default_input_device()
+                    .ok_or_else(|| RdfError::AudioDevice("No input device found".into()))?;
+                let (format, rate) = pick_format(&device, config).ok_or_else(|| {
+                    RdfError::AudioDevice(format!(
+                        "The default input device cannot be used: {}",
+                        no_usable_format(&device, config)
+                    ))
+                })?;
+                (device, format, rate)
             }
-            found.ok_or_else(|| {
-                RdfError::AudioDevice(format!("No input device matching '{}'", name))
-            })?
-        } else {
-            host.default_input_device()
-                .ok_or_else(|| RdfError::AudioDevice("No input device found".into()))?
         };
 
         match device.description() {
@@ -171,33 +303,6 @@ impl AudioCapture {
             Err(_) => log::info!("Input device: Unknown"),
         }
 
-        // Negotiate the stream format instead of demanding f32 at the
-        // configured rate: a device that only does i16, or only 44.1 kHz,
-        // is perfectly usable -- the DSP chain is built against whatever
-        // rate the source reports. Prefer f32 at the configured rate, then
-        // f32 at the nearest supported rate, then the same for i16.
-        let pick = |format: cpal::SampleFormat| -> Option<u32> {
-            let ranges = device.supported_input_configs().ok()?;
-            ranges
-                .filter(|r| r.channels() == config.channels && r.sample_format() == format)
-                .map(|r| {
-                    config
-                        .sample_rate
-                        .clamp(r.min_sample_rate(), r.max_sample_rate())
-                })
-                .min_by_key(|&rate| rate.abs_diff(config.sample_rate))
-        };
-        let (sample_format, sample_rate) = pick(cpal::SampleFormat::F32)
-            .map(|rate| (cpal::SampleFormat::F32, rate))
-            .or_else(|| pick(cpal::SampleFormat::I16).map(|rate| (cpal::SampleFormat::I16, rate)))
-            .ok_or_else(|| {
-                RdfError::AudioDevice(format!(
-                    "No {}-channel f32 or i16 input config on this device; \
-                     it supports: {}",
-                    config.channels,
-                    describe_configs(&device)
-                ))
-            })?;
         if sample_rate != config.sample_rate {
             log::warn!(
                 "Device cannot capture at {} Hz; using {} Hz",
@@ -222,7 +327,7 @@ impl AudioCapture {
         // consumer lags and the channel fills, drop the chunk and account
         // for it instead of stalling the driver.
         let mut gap = GapCounter::new(sample_rate, Arc::clone(&overrun));
-        let mut send_chunk = move |samples: Vec<f32>, info: &cpal::InputCallbackInfo| {
+        let send_chunk = move |samples: Vec<f32>, info: &cpal::InputCallbackInfo| {
             // Data is interleaved stereo.
             let frames = samples.len() / 2;
             let timestamp = info.timestamp();
@@ -259,36 +364,19 @@ impl AudioCapture {
             let _ = error_tx.send(Err(err));
         };
         let stream = match sample_format {
-            cpal::SampleFormat::F32 => device.build_input_stream(
-                stream_config,
-                move |data: &[f32], info: &cpal::InputCallbackInfo| {
-                    // Non-finite samples are zeroed for the same reason the
-                    // WAV source zeroes them: a driver glitch should read as
-                    // a dropout, not poison the filters and the output. The
-                    // map is branch-light and allocation-free beyond the
-                    // to_vec the chunk needs anyway.
-                    send_chunk(
-                        data.iter()
-                            .map(|&s| if s.is_finite() { s } else { 0.0 })
-                            .collect(),
-                        info,
-                    );
-                },
-                error_callback,
-                None,
-            ),
-            cpal::SampleFormat::I16 => device.build_input_stream(
-                stream_config,
-                move |data: &[i16], info: &cpal::InputCallbackInfo| {
-                    // Same normalization as the WAV source's integer path:
-                    // full scale is the type's magnitude, and an integer
-                    // sample cannot be non-finite.
-                    send_chunk(data.iter().map(|&s| s as f32 / 32768.0).collect(), info);
-                },
-                error_callback,
-                None,
-            ),
-            _ => unreachable!("pick() only returns F32 or I16"),
+            cpal::SampleFormat::F32 => {
+                build_stream::<f32>(&device, stream_config, send_chunk, error_callback)
+            }
+            cpal::SampleFormat::I32 => {
+                build_stream::<i32>(&device, stream_config, send_chunk, error_callback)
+            }
+            cpal::SampleFormat::I24 => {
+                build_stream::<cpal::I24>(&device, stream_config, send_chunk, error_callback)
+            }
+            cpal::SampleFormat::I16 => {
+                build_stream::<i16>(&device, stream_config, send_chunk, error_callback)
+            }
+            _ => unreachable!("pick_format only returns SAMPLE_FORMATS"),
         }
         .map_err(|e| RdfError::AudioStream(format!("{}", e)))?;
 
@@ -327,6 +415,17 @@ mod tests {
     fn counter() -> (GapCounter, Arc<AtomicBool>) {
         let overrun = Arc::new(AtomicBool::new(false));
         (GapCounter::new(SAMPLE_RATE, Arc::clone(&overrun)), overrun)
+    }
+
+    #[test]
+    fn test_device_is_matched_by_its_own_name_first() {
+        const NAME: &str = "HDA Intel PCH, ALC269VC Analog";
+        let rank = |wanted, id| match_rank(wanted, id, NAME);
+        assert_eq!(rank("hw:CARD=PCH,DEV=0", "hw:CARD=PCH,DEV=0"), Some(0));
+        assert_eq!(rank("hw:CARD=PCH,DEV=0", "plughw:CARD=PCH,DEV=0"), Some(2));
+        assert_eq!(rank("hda intel pch, alc269vc analog", "hw:0"), Some(1));
+        assert_eq!(rank("intel", "hw:0"), Some(2));
+        assert_eq!(rank("usb", "hw:0"), None);
     }
 
     #[test]

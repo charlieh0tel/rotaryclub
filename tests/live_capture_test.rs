@@ -40,7 +40,13 @@ impl PipeDevice {
             &alsa_config,
             format!(
                 "pcm.silence {{ type null }}\n\
-                 pcm.!default {{ type file slave.pcm silence file /dev/null infile \"{}\" format raw }}\n",
+                 pcm.!default {{ type file slave.pcm silence file /dev/null infile \"{0}\" format raw }}\n\
+                 pcm.radio_unplugged {{ type hw card 31 hint {{ show on description Radio }} }}\n\
+                 pcm.integers {{ type linear slave {{ pcm silence format S32_LE }} }}\n\
+                 pcm.radio_integer {{\n\
+                     type file slave.pcm integers file /dev/null infile \"{0}\" format raw\n\
+                     hint {{ show on description Radio }}\n\
+                 }}\n",
                 path.display()
             ),
         )
@@ -146,6 +152,72 @@ fn test_ctrl_c_stops_capture_from_a_silent_device() {
     assert!(ready, "capture did not start:\n{log}");
     assert!(interrupted, "Ctrl-C was ignored:\n{log}");
     assert!(status.success(), "{status}:\n{log}");
+}
+
+/// Two devices share a description, and the first cannot be opened.
+#[test]
+fn test_device_choice() {
+    let config = RdfConfig::default();
+    let block = config.audio.buffer_size * 2;
+    let mut device = PipeDevice::new("choice");
+    // Devices are listed only with the system's definitions loaded.
+    let alsa_config = format!("/usr/share/alsa/alsa.conf:{}", device.alsa_config.display());
+    let command = |args: &[&str]| {
+        let mut command = device.command();
+        command.env("ALSA_CONFIG_PATH", &alsa_config).args(args);
+        command
+    };
+
+    let listed = command(&["--list-devices"]).output().unwrap();
+    let refused = command(&["--device", "radio_unplugged"]).output().unwrap();
+
+    let dump = device.dir.join("dump.wav");
+    let stderr = device.dir.join("stderr");
+    let mut child = command(&["--device", "radio", "--dump-audio"])
+        .arg(&dump)
+        .stdout(Stdio::null())
+        .stderr(File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let audio: Vec<f32> = (0..block * 2)
+        .map(|i| i as f32 / (block * 2) as f32 - 0.5)
+        .collect();
+    let mut captured = wait_until(&mut child, |child| catches_sigint(child.id()));
+    if captured {
+        let samples = audio.iter().map(|s| (s * 2f32.powi(31)) as i32);
+        // The silence pushes the audio through the dump's buffer.
+        let silence = std::iter::repeat_n(0, block * 2);
+        let bytes: Vec<u8> = samples.chain(silence).flat_map(i32::to_ne_bytes).collect();
+        device.pipe.write_all(&bytes).unwrap();
+        captured = wait_until(&mut child, |_| {
+            std::fs::metadata(&dump).is_ok_and(|m| m.len() as usize > audio.len() * 4 + 1024)
+        });
+    }
+    if captured {
+        interrupt(&child);
+        wait_until(&mut child, |_| {
+            std::fs::read_to_string(&stderr).is_ok_and(|log| log.contains("Interrupted"))
+        });
+    } else {
+        child.kill().ok();
+    }
+    let dir = device.unplug();
+    child.wait().unwrap();
+    let log = std::fs::read_to_string(&stderr).unwrap();
+    let dumped = captured.then(|| read_wav(&dump));
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    for name in ["radio_unplugged", "radio_integer"] {
+        assert!(listed.contains(&format!("{name}  (Radio)")), "{listed}");
+    }
+    assert!(!refused.status.success());
+    let refusal = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        refusal.contains("No usable input device matching 'radio_unplugged'"),
+        "{refusal}"
+    );
+    assert!(dumped.expect(&log).starts_with(&audio), "{log}");
 }
 
 fn read_wav(path: &Path) -> Vec<f32> {
