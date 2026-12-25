@@ -11,7 +11,7 @@ use crate::rdf::north_ref_simple::SimpleNorthTracker;
 #[derive(Debug, Clone, Copy)]
 pub struct NorthTick {
     /// Global sample index where the tick was detected
-    pub sample_index: usize,
+    pub sample_index: u64,
     /// Estimated rotation period in samples (None if not yet established)
     pub period: Option<f32>,
     /// DPLL lock quality (0-1, higher is better lock)

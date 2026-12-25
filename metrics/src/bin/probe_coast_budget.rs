@@ -78,7 +78,7 @@ fn main() {
     for (i, chunk) in signal.chunks(512).enumerate() {
         let at = i * 512;
         for tick in tracker.process_buffer(chunk) {
-            if tick.sample_index > settle {
+            if tick.sample_index > settle as u64 {
                 coasted += 1;
             }
         }

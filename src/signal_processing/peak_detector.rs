@@ -169,7 +169,7 @@ impl PeakDetector {
     /// # Arguments
     /// * `sample` - The next audio sample to process
     pub fn detect_peak(&mut self, sample: f32) -> bool {
-        self.samples_since_peak += 1;
+        self.samples_since_peak = self.samples_since_peak.saturating_add(1);
 
         // Detect rising edge crossing threshold
         let crossed_threshold = !self.above_threshold
