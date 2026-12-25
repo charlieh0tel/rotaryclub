@@ -221,7 +221,9 @@ The KN5R sentence carries the same time in milliseconds.
 
     --north-tick-gain <DB>       North tick input gain in dB [default: 0]
 
-    --device <NAME>              Select input device by substring match
+    --device <NAME>              Input device: a name from --list-devices, such as
+                                 plughw:CARD=PCH,DEV=0, or part of a name or
+                                 description, taking the first match that works
 
     --list-devices               List available input devices and exit
 
