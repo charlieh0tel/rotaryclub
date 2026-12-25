@@ -11,3 +11,6 @@
 - When work completes a tracked item, update `TODO.md` in the same commit
   by marking that item done.
 - CLI code can use anyhow!  library code must not use anyhow!
+- Put anything large (worktrees, build directories, recordings, extracted
+  packages) in `./work`, which is gitignored, not in `/tmp`: that is a small
+  RAM disk shared with everything else on the machine.
