@@ -221,6 +221,8 @@ The KN5R sentence carries the same time in milliseconds.
                                  continues in numbered files (name-2.wav, ...).
                                  Lost audio is replaced by silence
 
+    --invert-north               Turn the north pulses over, if they arrive upside down
+
     --north-tick-gain <DB>       North tick input gain in dB [default: 0]
 
     --device <NAME>              Input device: a name from --list-devices, such as

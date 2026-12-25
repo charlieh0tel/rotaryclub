@@ -190,6 +190,9 @@ pub struct AudioConfig {
     pub doppler_channel: ChannelRole,
     /// Which channel contains the north tick reference
     pub north_tick_channel: ChannelRole,
+    /// Whether the north pulses point down, so that they have to be turned
+    /// over.
+    pub invert_north: bool,
 }
 
 /// Bearing calculation method
@@ -796,7 +799,11 @@ impl AudioConfig {
                 ChannelRole::Right => right,
             };
             doppler.push(doppler_sample);
-            north_tick.push(north_tick_sample);
+            north_tick.push(if self.invert_north {
+                -north_tick_sample
+            } else {
+                north_tick_sample
+            });
         }
 
         (doppler, north_tick)
@@ -834,6 +841,7 @@ impl Default for AudioConfig {
             // Default: Left channel = FM audio/Doppler, Right channel = North tick
             doppler_channel: ChannelRole::Left,
             north_tick_channel: ChannelRole::Right,
+            invert_north: false,
         }
     }
 }

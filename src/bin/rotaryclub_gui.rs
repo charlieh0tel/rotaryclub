@@ -55,6 +55,10 @@ struct Args {
     #[arg(long)]
     dump_audio: Option<PathBuf>,
 
+    /// Turn the north pulses over, if they arrive upside down
+    #[arg(long)]
+    invert_north: bool,
+
     #[arg(long, default_value = "0")]
     north_tick_gain: f32,
 
@@ -1392,6 +1396,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     config.north_tick.gain_db = args.north_tick_gain;
+    config.audio.invert_north = args.invert_north;
 
     if args.swap_channels {
         config.audio.doppler_channel = ChannelRole::Right;
