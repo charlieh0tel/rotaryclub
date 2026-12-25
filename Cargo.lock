@@ -3020,7 +3020,7 @@ dependencies = [
 
 [[package]]
 name = "rotaryclub-metrics"
-version = "4.3.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
