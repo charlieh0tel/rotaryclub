@@ -65,7 +65,7 @@ fn angle_error_deg(measured: f32, expected: f32) -> f64 {
 
 fn make_north_tick(sample_index: usize, samples_per_rotation: f32) -> NorthTick {
     NorthTick {
-        sample_index,
+        sample_index: sample_index as u64,
         period: Some(samples_per_rotation),
         lock_quality: None,
         phase_variance: None,

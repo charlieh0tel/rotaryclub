@@ -21,8 +21,8 @@ pub struct BearingCalculatorBase {
     /// The configured trim, converted from microseconds to samples once.
     north_tick_timing_adjustment: f32,
     confidence: ConfidenceConfig,
-    pub sample_counter: usize,
-    buffer_start_sample: usize,
+    pub sample_counter: u64,
+    buffer_start_sample: u64,
     smoother: BearingSmoother,
     /// The most audio one buffer has held, which is what a block of the
     /// smoothing window stands for when audio is lost.
@@ -177,8 +177,8 @@ impl BearingCalculatorBase {
     /// Calculate the sample offset from the north tick using buffer_start_sample.
     /// Returns buffer_start_sample - tick.sample_index (can be negative if tick is
     /// within the current buffer).
-    pub fn offset_from_north_tick(&self, north_tick: &NorthTick) -> isize {
-        self.buffer_start_sample as isize - north_tick.sample_index as isize
+    pub fn offset_from_north_tick(&self, north_tick: &NorthTick) -> i64 {
+        self.buffer_start_sample as i64 - north_tick.sample_index as i64
     }
 
     /// Calculate samples elapsed since north tick for a buffer sample index.
@@ -206,7 +206,7 @@ impl BearingCalculatorBase {
 
     /// Advance the sample counter by the given amount
     pub fn advance_counter(&mut self, samples: usize) {
-        self.sample_counter += samples;
+        self.sample_counter += samples as u64;
     }
 
     /// Advance over a capture gap: move the counter and drop the DSP state

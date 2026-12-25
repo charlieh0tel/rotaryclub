@@ -8,8 +8,8 @@ use std::f32::consts::PI;
 
 use super::north_ref_common::{
     QuietChannelWatch, centroid_half_width, derive_delay_compensation, derive_peak_timing,
-    detection_threshold, estimate_fraction, highpass_taps, preprocess_north_buffer, retain_tail,
-    split_effective_time, validate_north_tick_config,
+    detection_threshold, estimate_fraction, highpass_taps, preprocess_north_buffer, pulse_sample,
+    retain_tail, split_effective_time, validate_north_tick_config,
 };
 
 const MIN_TICK_SPACING_FRACTION: f32 = 0.75;
@@ -232,7 +232,7 @@ pub struct DpllNorthTracker {
     /// because the detector defers a crossing until its search window and
     /// trailing context have both been seen.
     detector_deferral_samples: usize,
-    last_tick_sample: Option<usize>,
+    last_tick_sample: Option<u64>,
 
     // PLL state
     phase: f32,     // Current phase estimate (radians, 0-2π)
@@ -246,7 +246,7 @@ pub struct DpllNorthTracker {
     min_omega: f32,
     max_omega: f32,
 
-    sample_counter: usize,
+    sample_counter: u64,
     sample_rate: f32,
 
     // Rolling statistics for lock quality
@@ -261,12 +261,12 @@ pub struct DpllNorthTracker {
     /// measured or coasted, for the interval above. Kept as
     /// integer-plus-fraction because past 2^24 an f32 absolute time cannot
     /// represent a sample.
-    last_emitted: Option<(usize, f32)>,
+    last_emitted: Option<(u64, f32)>,
     emitted_intervals_seen: u32,
     /// Recent detection intervals while unlocked, for acquisition seeding.
     /// See `try_seed_from_intervals`.
     seed_intervals: Vec<f32>,
-    seed_last_detection: Option<usize>,
+    seed_last_detection: Option<u64>,
     seed_cooldown: u32,
     /// One marginal-zone jump is armed when the gate's recent rejection
     /// rate says tracking broke. Bit per gated detection, 1 = rejected.
@@ -281,10 +281,10 @@ pub struct DpllNorthTracker {
     quiet_watch: QuietChannelWatch,
     threshold: f32,
     /// Where a pulse was last accepted, for coasting and lock state.
-    last_measured_sample: Option<usize>,
+    last_measured_sample: Option<u64>,
     /// Where a detection was last rejected, so coasting can stand aside while
     /// detections are being disputed without standing aside forever.
-    last_rejection_sample: Option<usize>,
+    last_rejection_sample: Option<u64>,
     /// Sub-sample part of the last emitted tick, so coasting advances by the
     /// true period instead of accumulating a rounding error every rotation.
     last_tick_fraction: f32,
@@ -323,7 +323,7 @@ impl DpllNorthTracker {
     /// SEED_INTERVALS intervals within SEED_TOLERANCE of their median.
     /// Impulse trains and dropout-doubled intervals fail that test; a real
     /// rotation cannot.
-    fn try_seed_from_intervals(&mut self, compensated_sample: usize, gate_inactive: bool) {
+    fn try_seed_from_intervals(&mut self, compensated_sample: u64, gate_inactive: bool) {
         if let Some(last) = self.seed_last_detection {
             let interval = compensated_sample.saturating_sub(last) as f32;
             if interval > 0.0 {
@@ -667,7 +667,7 @@ impl DpllNorthTracker {
         let advance =
             (self.frequency as f64 * samples as f64).rem_euclid(2.0 * std::f64::consts::PI);
         self.phase = Self::wrap_phase(self.phase + advance as f32);
-        self.sample_counter += samples;
+        self.sample_counter += samples as u64;
         // The delay line holds pre-gap audio that no longer adjoins what
         // follows it.
         self.highpass.reset();
@@ -692,8 +692,7 @@ impl DpllNorthTracker {
             return Vec::new();
         };
         let delay = derive_delay_compensation(&self.highpass, self.pulse_reference_offset);
-        let global_sample = (self.sample_counter as isize + rel).max(0) as usize;
-        let compensated_sample = global_sample.saturating_sub(delay.delay_samples);
+        let compensated_sample = pulse_sample(self.sample_counter, rel, delay.delay_samples);
         if let Some(last) = self.last_tick_sample {
             let min_spacing = (2.0 * PI / self.frequency) * MIN_TICK_SPACING_FRACTION;
             if (compensated_sample.saturating_sub(last) as f32) < min_spacing {
@@ -782,7 +781,7 @@ impl DpllNorthTracker {
     }
 
     /// Samples since a pulse was last accepted at the given position.
-    fn coasted_samples(&self, at: usize) -> Option<usize> {
+    fn coasted_samples(&self, at: u64) -> Option<u64> {
         self.last_measured_sample
             .map(|measured| at.saturating_sub(measured))
     }
@@ -850,10 +849,10 @@ impl DpllNorthTracker {
     }
 
     /// Whether the rotation estimate is recent enough to predict from.
-    fn within_coast_budget(&self, at: usize) -> bool {
+    fn within_coast_budget(&self, at: u64) -> bool {
         let budget = self.coast_budget_samples();
         self.coasted_samples(at)
-            .is_some_and(|coasted| coasted <= budget)
+            .is_some_and(|coasted| coasted <= budget as u64)
     }
 
     /// Confidence in a tick predicted rather than measured, falling to zero at
@@ -871,19 +870,19 @@ impl DpllNorthTracker {
     /// The budget's contract is that accumulated error stays inside
     /// `MAX_COAST_TIMING_ERROR_SAMPLES`, so the fraction of the budget spent
     /// is the fraction of that error to expect.
-    fn coast_drift_variance(&self, at: usize) -> f32 {
+    fn coast_drift_variance(&self, at: u64) -> f32 {
         let spent = 1.0 - self.coast_quality_scale(at);
         let drift_samples = MAX_COAST_TIMING_ERROR_SAMPLES * spent;
         let drift_radians = drift_samples * self.frequency;
         drift_radians * drift_radians
     }
 
-    fn coast_quality_scale(&self, at: usize) -> f32 {
+    fn coast_quality_scale(&self, at: u64) -> f32 {
         let budget = self.coast_budget_samples();
         if budget == 0 {
             return 0.0;
         }
-        let coasted = self.coasted_samples(at).unwrap_or(usize::MAX);
+        let coasted = self.coasted_samples(at).unwrap_or(u64::MAX);
         1.0 - (coasted as f32 / budget as f32).clamp(0.0, 1.0)
     }
 
@@ -908,7 +907,7 @@ impl DpllNorthTracker {
 
     /// Emit ticks from the tracked rotation for rotations that produced no
     /// usable detection, up to `until_sample`.
-    fn coast_to(&mut self, until_sample: usize, ticks: &mut Vec<NorthTick>) {
+    fn coast_to(&mut self, until_sample: u64, ticks: &mut Vec<NorthTick>) {
         // Predicting requires a rotation estimate worth predicting from.
         if !self.locked() || self.frequency <= FREQUENCY_EPSILON {
             return;
@@ -955,8 +954,8 @@ impl DpllNorthTracker {
         // position already passed. Reserving only the dead time would leave
         // room for a predicted tick to land inside the dead time of a
         // detection that has not surfaced yet.
-        let reserved =
-            (period * MIN_TICK_SPACING_FRACTION).round() as usize + self.detector_deferral_samples;
+        let reserved = (period * MIN_TICK_SPACING_FRACTION).round() as u64
+            + self.detector_deferral_samples as u64;
 
         while let Some(last) = self.last_tick_sample {
             // Advance a fractional epoch. Rounding the period on every
@@ -964,7 +963,7 @@ impl DpllNorthTracker {
             // is 29.952 samples, so a rounded step drifts the better part of
             // a sample every twenty rotations.
             let position = last as f64 + self.last_tick_fraction as f64 + period as f64;
-            let next = position.round().max(0.0) as usize;
+            let next = position.round().max(0.0) as u64;
             if next + reserved > until_sample || !self.within_coast_budget(next) {
                 break;
             }
@@ -1053,8 +1052,8 @@ impl DpllNorthTracker {
                 self.centroid_half_width,
             );
 
-            let global_sample = (self.sample_counter as isize + peak_idx).max(0) as usize;
-            let compensated_sample = global_sample.saturating_sub(delay.delay_samples);
+            let compensated_sample =
+                pulse_sample(self.sample_counter, peak_idx, delay.delay_samples);
             let period_estimate = 2.0 * PI / self.frequency;
 
             // Fill in rotations that produced no usable detection before
@@ -1274,13 +1273,13 @@ impl DpllNorthTracker {
             self.filter_tail_len,
         );
 
-        self.sample_counter += buffer.len();
+        self.sample_counter += buffer.len() as u64;
 
         // Cover the tail of the buffer, where a dropout that started mid-way
         // through leaves rotations with no detection to trigger the fill.
         let buffer_end = self
             .sample_counter
-            .saturating_sub(delay.delay_samples.max(1));
+            .saturating_sub(delay.delay_samples.max(1) as u64);
         self.coast_to(buffer_end, &mut ticks);
 
         ticks

@@ -7,8 +7,8 @@ use std::f32::consts::PI;
 
 use super::north_ref_common::{
     QuietChannelWatch, centroid_half_width, derive_delay_compensation, derive_peak_timing,
-    detection_threshold, estimate_fraction, highpass_taps, preprocess_north_buffer, retain_tail,
-    split_effective_time, validate_north_tick_config,
+    detection_threshold, estimate_fraction, highpass_taps, preprocess_north_buffer, pulse_sample,
+    retain_tail, split_effective_time, validate_north_tick_config,
 };
 
 const PERIOD_SMOOTHING_FACTOR: f32 = 0.1;
@@ -23,7 +23,7 @@ pub struct SimpleNorthTracker {
     centroid_half_width: usize,
     filter_tail_len: usize,
     nominal_period_samples: f32,
-    last_tick_sample: Option<usize>,
+    last_tick_sample: Option<u64>,
     /// Sub-sample position of the last tick, so the period estimate is not
     /// requantized to whole samples on every rotation.
     last_tick_fraction: f32,
@@ -33,7 +33,7 @@ pub struct SimpleNorthTracker {
     period_variance: Option<f32>,
     /// Intervals measured so far, so a variance is not reported off one.
     intervals_seen: usize,
-    sample_counter: usize,
+    sample_counter: u64,
     sample_rate: f32,
     filter_buffer: Vec<f32>,
     // Filtered samples preceding filter_buffer, for estimator windows that
@@ -168,7 +168,7 @@ impl SimpleNorthTracker {
     /// Advance the sample clock over lost samples so tick indices after a
     /// capture gap stay on the real timeline.
     pub fn advance_samples(&mut self, samples: usize) {
-        self.sample_counter += samples;
+        self.sample_counter += samples as u64;
         self.peak_detector.reset_continuity();
         self.filter_tail.clear();
         // The delay line holds pre-gap audio that no longer adjoins what
@@ -186,8 +186,7 @@ impl SimpleNorthTracker {
             return Vec::new();
         };
         let delay = derive_delay_compensation(&self.highpass, self.pulse_reference_offset);
-        let global_sample = (self.sample_counter as isize + rel).max(0) as usize;
-        let compensated_sample = global_sample.saturating_sub(delay.delay_samples);
+        let compensated_sample = pulse_sample(self.sample_counter, rel, delay.delay_samples);
         if let Some(last) = self.last_tick_sample {
             let period_reference = self
                 .samples_per_rotation
@@ -260,8 +259,8 @@ impl SimpleNorthTracker {
             // configured delay compensation. peak_idx can be slightly
             // negative when its search window completed across a buffer
             // boundary.
-            let global_sample = (self.sample_counter as isize + peak_idx).max(0) as usize;
-            let compensated_sample = global_sample.saturating_sub(delay.delay_samples);
+            let compensated_sample =
+                pulse_sample(self.sample_counter, peak_idx, delay.delay_samples);
 
             if let Some(last) = self.last_tick_sample {
                 let period_reference = self
@@ -370,7 +369,7 @@ impl SimpleNorthTracker {
             self.filter_tail_len,
         );
 
-        self.sample_counter += buffer.len();
+        self.sample_counter += buffer.len() as u64;
         ticks
     }
 

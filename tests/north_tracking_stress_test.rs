@@ -980,7 +980,7 @@ fn test_coasting_stops_before_its_error_escapes_the_bound() {
 
         let coasted: Vec<&NorthTick> = ticks
             .iter()
-            .filter(|tick| tick.sample_index > settle_samples)
+            .filter(|tick| tick.sample_index > settle_samples as u64)
             .collect();
         // Not coasting at all used to satisfy this test, at every bandwidth,
         // so a regression disabling holdover entirely passed it silently.

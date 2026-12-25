@@ -376,7 +376,7 @@ fn test_coasted_ticks_report_growing_uncertainty() {
 
     let coasted: Vec<f32> = results
         .iter()
-        .filter(|r| r.north_tick.sample_index > settle)
+        .filter(|r| r.north_tick.sample_index > settle as u64)
         .filter_map(|r| r.north_tick.phase_variance)
         .collect();
 
@@ -697,7 +697,7 @@ fn test_smoothed_bearing_never_claims_to_beat_one_block() {
             let mut range = vec![(f32::INFINITY, 0.0f32); signal.len() / 2 / block + 1];
             for result in &run(&single) {
                 if let Some(sigma) = stated(result) {
-                    let (low, high) = &mut range[result.north_tick.sample_index / block];
+                    let (low, high) = &mut range[result.north_tick.sample_index as usize / block];
                     *low = low.min(sigma);
                     *high = high.max(sigma);
                 }
@@ -705,7 +705,7 @@ fn test_smoothed_bearing_never_claims_to_beat_one_block() {
 
             let (mut error, mut claimed, mut count) = (0.0f64, 0.0f64, 0usize);
             for result in &run(&smoothed) {
-                let index = result.north_tick.sample_index / block;
+                let index = result.north_tick.sample_index as usize / block;
                 let Some(sigma) = stated(result).filter(|_| index > window) else {
                     continue;
                 };

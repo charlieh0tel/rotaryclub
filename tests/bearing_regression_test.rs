@@ -595,7 +595,7 @@ fn test_bearing_buffer_boundary_phase_jump_cases() {
                 tick_sample,
             );
             let tick = NorthTick {
-                sample_index: tick_sample,
+                sample_index: tick_sample as u64,
                 period: Some(samples_per_rotation),
                 lock_quality: None,
                 phase_variance: None,
@@ -1348,7 +1348,7 @@ fn test_bearings_are_right_after_a_gap_of_part_of_a_rotation() {
         let bearings: Vec<f32> = processor
             .process_audio(after)
             .iter()
-            .filter(|r| r.north_tick.sample_index >= settled)
+            .filter(|r| r.north_tick.sample_index >= settled as u64)
             .filter_map(|r| r.bearing.map(|b| b.raw_bearing))
             .collect();
 
@@ -1566,7 +1566,7 @@ fn test_signal_present_ignores_volume() {
             .expect("processor")
             .process_signal(&signal)
         {
-            let sample = result.north_tick.sample_index;
+            let sample = result.north_tick.sample_index as usize;
             if let Some(bearing) = result.bearing.filter(|_| sample > rate as usize) {
                 blocks.insert(sample / block, bearing.signal_present);
             }
@@ -1613,7 +1613,7 @@ fn test_bearings_hold_across_sample_rates() {
             .expect("processor")
             .process_signal(&signal)
             .iter()
-            .filter(|result| result.north_tick.sample_index > sample_rate as usize / 2)
+            .filter(|result| result.north_tick.sample_index > u64::from(sample_rate) / 2)
             .filter_map(|result| result.bearing)
             .map(|bearing| angle_error(bearing.raw_bearing, BEARING))
             .collect();

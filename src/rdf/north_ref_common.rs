@@ -466,13 +466,21 @@ pub(super) fn derive_delay_compensation(
     }
 }
 
+/// Stream position of the pulse behind a filtered peak at `peak_idx`, which
+/// is relative to the current buffer and negative in an earlier one.
+pub(super) fn pulse_sample(buffer_start: u64, peak_idx: isize, delay_samples: usize) -> u64 {
+    buffer_start
+        .saturating_add_signed(peak_idx as i64)
+        .saturating_sub(delay_samples as u64)
+}
+
 /// Re-anchor an effective tick time onto the nearest sample index.
 ///
 /// Callers accumulate corrections against a whole-sample base; once the total
 /// exceeds half a sample the nearest index is a different one. Splitting here
 /// keeps the reported fraction inside half a sample, so consumers never have
 /// to reason about an offset that points past a neighbouring sample.
-pub(super) fn split_effective_time(base_sample: usize, offset: f32) -> (usize, f32) {
+pub(super) fn split_effective_time(base_sample: u64, offset: f32) -> (u64, f32) {
     if !offset.is_finite() {
         return (base_sample, 0.0);
     }
@@ -486,7 +494,7 @@ pub(super) fn split_effective_time(base_sample: usize, offset: f32) -> (usize, f
         return (0, 0.0);
     }
     let fraction = offset - whole;
-    (index as usize, fraction)
+    (index as u64, fraction)
 }
 
 pub(super) fn preprocess_north_buffer(

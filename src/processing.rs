@@ -526,8 +526,8 @@ mod tests {
         assert_eq!(processor.filtered_doppler().len(), block / 2 + block);
         let at = |t: &TickResult| t.north_tick.sample_index;
         assert!(ticks.is_sorted_by_key(at));
-        assert!(ticks.iter().any(|t| at(t) < before_gap));
-        assert!(ticks.iter().any(|t| at(t) >= before_gap + block));
+        assert!(ticks.iter().any(|t| at(t) < before_gap as u64));
+        assert!(ticks.iter().any(|t| at(t) >= (before_gap + block) as u64));
     }
 
     #[test]
@@ -602,7 +602,7 @@ mod tests {
         let after = first_tick_after_gap.expect("ticks after the gap");
 
         assert!(
-            after - before >= gap_frames,
+            after - before >= gap_frames as u64,
             "tick after gap at {} vs {} before: spacing {} must include the {}-frame gap",
             after,
             before,
