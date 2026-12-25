@@ -170,15 +170,8 @@ fn start_processing(
     config: RdfConfig,
     tx: Sender<GuiUpdate>,
 ) -> anyhow::Result<StartResult> {
-    // Same guard as the CLI: the dump writer truncates its path on creation,
-    // so pointing it at the input would destroy the recording being read.
-    if let (Some(input), Some(dump)) = (&args.input, &args.dump_audio)
-        && rotaryclub::cli::same_file(input, dump)
-    {
-        anyhow::bail!(
-            "--dump-audio points at the input file {}; writing would destroy it",
-            input.display()
-        );
+    if args.input.is_some() && args.dump_audio.is_some() {
+        anyhow::bail!("--dump-audio records live audio, so it cannot be used with --input");
     }
 
     // Validate the whole configuration before any input is opened -- the
@@ -1389,7 +1382,8 @@ fn main() -> anyhow::Result<()> {
     config.doppler.method = args.method;
     config.north_tick.mode = args.north_mode;
     config.north_tick.estimator = args.north_estimator;
-    config.bearing.north_offset_degrees = args.north_offset;
+    // The slider runs from 0 to 360.
+    config.bearing.north_offset_degrees = args.north_offset.rem_euclid(360.0);
 
     if let Some(rotation) = args.rotation {
         config.apply_rotation(rotation);
