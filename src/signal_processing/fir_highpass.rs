@@ -166,6 +166,22 @@ impl FirHighpass {
         }
     }
 
+    /// Reading of the phase estimator for the impulse response, as an offset
+    /// from group delay. The counterpart of `centroid_offset`.
+    pub fn phase_offset(&self, half_width: usize, sample_rate: f32) -> f32 {
+        let taps = self.core.taps();
+        let peak_offset = self.peak_offset();
+        let peak = self.core.group_delay_samples() as isize + peak_offset as isize;
+        peak_offset
+            + pulse_phase_offset(half_width as isize, sample_rate, |offset| {
+                usize::try_from(peak + offset)
+                    .ok()
+                    .and_then(|i| taps.get(i))
+                    .copied()
+                    .unwrap_or(0.0)
+            })
+    }
+
     /// Compute the filtered impulse peak offset for pulse detection
     ///
     /// Returns the sample offset from group delay to the maximum positive
@@ -183,6 +199,38 @@ impl FirHighpass {
             .unwrap_or(group_delay);
         peak_idx as f32 - group_delay as f32
     }
+}
+
+/// Frequency whose phase times the pulse.
+///
+/// A given phase error is a smaller time error at a higher frequency, but the
+/// pulse weakens toward the top of the band. With white noise added to the
+/// recordings, 5 kHz scatters more than the energy centroid does, while 8 to
+/// 14 kHz scatters less.
+const PULSE_PHASE_HZ: f64 = 11_000.0;
+
+/// Time of a pulse from its phase at `PULSE_PHASE_HZ`, in samples after the
+/// middle of the window.
+///
+/// `sample_at` takes an offset from the middle, up to `half_width` either way.
+/// Moving a pulse turns the phase in exact proportion wherever it falls
+/// between samples, which is not true of a centroid.
+pub(crate) fn pulse_phase_offset(
+    half_width: isize,
+    sample_rate: f32,
+    sample_at: impl Fn(isize) -> f64,
+) -> f32 {
+    let step = std::f64::consts::TAU * (PULSE_PHASE_HZ / sample_rate as f64).min(0.25);
+    let taper = std::f64::consts::PI / (half_width + 1) as f64;
+    let (mut re, mut im) = (0.0, 0.0);
+    for offset in -half_width..=half_width {
+        let weight = 0.5 + 0.5 * (taper * offset as f64).cos();
+        let value = weight * sample_at(offset);
+        let (sin, cos) = (step * offset as f64).sin_cos();
+        re += value * cos;
+        im += value * sin;
+    }
+    (im.atan2(re) / step) as f32
 }
 
 impl Filter for FirHighpass {

@@ -306,6 +306,13 @@ pub enum NorthPulseEstimator {
     AmplitudeCentroid,
     /// First moment weighted by sample value squared
     EnergyCentroid,
+    /// Phase of the pulse at one frequency
+    ///
+    /// Reads nearly the same wherever the pulse falls between samples, where
+    /// the energy centroid swings by about half a degree on the recordings,
+    /// and scatters less in a noisy north channel. The recordings are too
+    /// clean for either to change how much their bearings scatter.
+    Phase,
 }
 
 impl NorthPulseEstimator {
@@ -313,7 +320,7 @@ impl NorthPulseEstimator {
     /// moment. Zero marks an estimator that takes no moment at all.
     pub(crate) fn weight_exponent(self) -> i32 {
         match self {
-            NorthPulseEstimator::HardLimiter => 0,
+            NorthPulseEstimator::HardLimiter | NorthPulseEstimator::Phase => 0,
             NorthPulseEstimator::AmplitudeCentroid => 1,
             NorthPulseEstimator::EnergyCentroid => 2,
         }
@@ -378,7 +385,7 @@ impl NorthPulseEstimator {
         self.weight_exponent() % 2 == 1
     }
 
-    /// Half-width of the window the moment is taken over, in microseconds.
+    /// Half-width of the window the estimate is taken over, in microseconds.
     ///
     /// Wider suits a weighting that spreads across the pulse and narrower one
     /// that concentrates on the peak, so it belongs to the estimator rather
@@ -393,6 +400,7 @@ impl NorthPulseEstimator {
             NorthPulseEstimator::HardLimiter => 0.0,
             NorthPulseEstimator::AmplitudeCentroid => 42.0,
             NorthPulseEstimator::EnergyCentroid => 85.0,
+            NorthPulseEstimator::Phase => 104.0,
         }
     }
 }
