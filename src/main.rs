@@ -372,7 +372,15 @@ fn run_processing_loop(
             if !line.is_empty() && !print_line(&line)? {
                 return Ok(false);
             }
-            *next_output_frame = result.north_tick.sample_index as f64 + output_interval_frames;
+            // Counted from when this line was due, not from the tick that
+            // happened to follow, or every interval would round up to a whole
+            // number of rotations. After a gap, start afresh.
+            let frame = result.north_tick.sample_index as f64;
+            if frame - *next_output_frame < output_interval_frames {
+                *next_output_frame += output_interval_frames;
+            } else {
+                *next_output_frame = frame + output_interval_frames;
+            }
         }
         Ok(true)
     };

@@ -137,3 +137,19 @@ fn test_upside_down_north_pulses() {
 fn test_recording_is_processed_at_its_own_sample_rate() {
     assert_bearing("44100", &test_signal(44_100), 44_100, &[], BEARING);
 }
+
+#[test]
+fn test_output_rate_is_kept_when_rotations_do_not_divide_it() {
+    let path = std::env::temp_dir().join(format!("rotaryclub_rate_{}.wav", std::process::id()));
+    rotaryclub::save_wav(path.to_str().unwrap(), &test_signal(48_000), 48_000).unwrap();
+    // Rotations come at about 1602 Hz, so lines cannot be evenly spaced.
+    let output = Command::new(env!("CARGO_BIN_EXE_rotaryclub"))
+        .args(["--format", "csv", "--output-rate", "1000", "-i"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let lines = output.stdout.iter().filter(|&&b| b == b'\n').count() as f32 - 1.0;
+    let rate = lines / SECONDS;
+    assert!((950.0..=1001.0).contains(&rate), "{rate} lines a second");
+}
