@@ -87,6 +87,14 @@ struct Args {
     list_devices: bool,
 }
 
+/// Print a message for the person watching. Unlike `eprintln!`, does not panic
+/// when standard error is closed, as in `rotaryclub 2>&1 | head`.
+macro_rules! status {
+    ($($message:tt)*) => {
+        let _ = writeln!(std::io::stderr(), $($message)*);
+    };
+}
+
 /// Print a line of output, returning false once nothing is reading it, as
 /// when piped into `head`.
 fn print_line(line: &str) -> std::io::Result<bool> {
@@ -103,7 +111,7 @@ fn main() -> anyhow::Result<()> {
     if args.list_devices {
         let devices = list_input_devices()?;
         if devices.is_empty() {
-            eprintln!("No input devices found.");
+            status!("No input devices found.");
         } else {
             for name in &devices {
                 if !print_line(name)? {
@@ -168,12 +176,12 @@ fn main() -> anyhow::Result<()> {
 
     let (source, is_file_input): (Box<dyn AudioSource>, bool) = match &args.input {
         Some(path) => {
-            eprintln!("Loading WAV file: {}", path.display());
+            status!("Loading WAV file: {}", path.display());
             let chunk_size = config.audio.buffer_size * 2;
             (Box::new(WavFileSource::new(path, chunk_size)?), true)
         }
         None => {
-            eprintln!("Starting audio capture...");
+            status!("Starting audio capture...");
             let mut device = DeviceSource::new(&config.audio, args.device.as_deref())?;
             // Without this, Ctrl-C would wait for audio that a silent device
             // may never deliver.
@@ -186,30 +194,32 @@ fn main() -> anyhow::Result<()> {
     // configured rate, so it must match the source's actual rate.
     config.audio.set_sample_rate(source.sample_rate());
 
-    eprintln!("=== Rotary Club - Pseudo Doppler RDF ===");
-    eprintln!("Sample rate: {} Hz", config.audio.sample_rate);
-    eprintln!(
+    status!("=== Rotary Club - Pseudo Doppler RDF ===");
+    status!("Sample rate: {} Hz", config.audio.sample_rate);
+    status!(
         "Nominal rotation: {} Hz (actual tracked by DPLL)",
         config.doppler.expected_freq
     );
-    eprintln!(
+    status!(
         "Doppler bandpass: {}-{} Hz",
-        config.doppler.bandpass_low, config.doppler.bandpass_high
+        config.doppler.bandpass_low,
+        config.doppler.bandpass_high
     );
-    eprintln!(
+    status!(
         "North tick threshold: {} of the expected pulse",
         config.north_tick.resolved_threshold_fraction()
     );
-    eprintln!("North tick tracking: {:?}", config.north_tick.mode);
-    eprintln!("Bearing method: {:?}", config.doppler.method);
-    eprintln!("Output rate: {} Hz", config.bearing.output_rate_hz);
-    eprintln!(
+    status!("North tick tracking: {:?}", config.north_tick.mode);
+    status!("Bearing method: {:?}", config.doppler.method);
+    status!("Output rate: {} Hz", config.bearing.output_rate_hz);
+    status!(
         "Channel assignment: Doppler={:?}, North tick={:?}",
-        config.audio.doppler_channel, config.audio.north_tick_channel
+        config.audio.doppler_channel,
+        config.audio.north_tick_channel
     );
-    eprintln!();
+    status!();
 
-    eprintln!("Processing...");
+    status!("Processing...");
 
     let formatter = create_formatter(args.format, args.verbose >= 1);
     if let Some(header) = formatter.header()
@@ -231,25 +241,25 @@ fn main() -> anyhow::Result<()> {
     if args.input.is_some()
         && let Some(bearing) = stats.bearing_stats.summary()
     {
-        eprintln!();
-        eprintln!("Bearing statistics:");
-        eprintln!("  Measurements: {}", bearing.count);
-        eprintln!("  Mean: {:.1}°", bearing.mean);
-        eprintln!("  Std dev: {:.1}°", bearing.std_dev);
-        eprintln!("  Min: {:.1}°", bearing.min);
-        eprintln!("  Max: {:.1}°", bearing.max);
-        eprintln!("  Range: {:.1}°", bearing.range);
+        status!();
+        status!("Bearing statistics:");
+        status!("  Measurements: {}", bearing.count);
+        status!("  Mean: {:.1}°", bearing.mean);
+        status!("  Std dev: {:.1}°", bearing.std_dev);
+        status!("  Min: {:.1}°", bearing.min);
+        status!("  Max: {:.1}°", bearing.max);
+        status!("  Range: {:.1}°", bearing.range);
     }
 
     if args.input.is_some() && stats.rotation_stats.count > 0 {
-        eprintln!();
-        eprintln!("Rotation statistics:");
-        eprintln!("  Measurements: {}", stats.rotation_stats.count);
-        eprintln!("  Mean: {:.1} Hz", stats.rotation_stats.mean);
-        eprintln!("  Std dev: {:.3} Hz", stats.rotation_stats.std_dev);
-        eprintln!("  Min: {:.1} Hz", stats.rotation_stats.min);
-        eprintln!("  Max: {:.1} Hz", stats.rotation_stats.max);
-        eprintln!(
+        status!();
+        status!("Rotation statistics:");
+        status!("  Measurements: {}", stats.rotation_stats.count);
+        status!("  Mean: {:.1} Hz", stats.rotation_stats.mean);
+        status!("  Std dev: {:.3} Hz", stats.rotation_stats.std_dev);
+        status!("  Min: {:.1} Hz", stats.rotation_stats.min);
+        status!("  Max: {:.1} Hz", stats.rotation_stats.max);
+        status!(
             "  Range: {:.3} Hz",
             stats.rotation_stats.max - stats.rotation_stats.min
         );
@@ -462,7 +472,7 @@ fn run_processing_loop(
     }
 
     if interrupted.load(Ordering::SeqCst) {
-        eprintln!("Interrupted; finalizing...");
+        status!("Interrupted; finalizing...");
     }
 
     // Whatever was still short of a block, and the last tick, whose search
@@ -486,7 +496,7 @@ fn run_processing_loop(
     }
 
     if let Some(writer) = dump_writer {
-        eprintln!("Wrote {} sample frames of audio dump", writer.len() / 2);
+        status!("Wrote {} sample frames of audio dump", writer.len() / 2);
         writer.finalize()?;
     }
 
